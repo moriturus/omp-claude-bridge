@@ -23,6 +23,22 @@ test("rejected always surfaces, regardless of utilization", () => {
 	assert.match(notice.message, /^Claude rate limited \(seven_day\) — resets at /);
 });
 
+test("rejected subscription quota distinguishes active Extra Usage from a block", () => {
+	for (const active of [{ isUsingOverage: true }, { overageInUse: true }]) {
+		assert.match(
+			rateLimitNotice({ status: "rejected", rateLimitType: "five_hour", overageStatus: "allowed_warning", ...active }).message,
+			/subscription limit reached \(five_hour\).*continuing with Extra Usage/,
+		);
+	}
+	for (const blocked of [
+		{ overageEnabled: true },
+		{ isUsingOverage: true, overageStatus: "rejected" },
+		{ isUsingOverage: true, rateLimitType: "overage" },
+	]) {
+		assert.match(rateLimitNotice({ status: "rejected", rateLimitType: "five_hour", ...blocked }).message, /^Claude rate limited/);
+	}
+});
+
 test("rejected without fields falls back to 'unknown'", () => {
 	assert.equal(
 		rateLimitNotice({ status: "rejected" })?.message,
