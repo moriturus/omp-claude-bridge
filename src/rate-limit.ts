@@ -31,6 +31,7 @@ export function rateLimitNotice(
 		return { message: `Claude rate limited (${info.rateLimitType ?? "unknown"}) — resets at ${resetsAt}`, level: "warning" };
 	}
 	if (info?.status === "allowed_warning") {
+		if (info.rateLimitType === "overage" && (info.isUsingOverage ?? info.overageInUse) === false) return null;
 		const percentage = (info.utilization ?? 0) * 100;
 		if (percentage >= threshold) {
 			return { message: `Claude rate limit warning: ${Math.round(percentage)}% used (${info.rateLimitType ?? ""})`, level: "warning" };

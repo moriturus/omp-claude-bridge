@@ -17,6 +17,13 @@ test("allowed_warning at/above the threshold warns with rounded utilization + ty
 	assert.equal(rateLimitNotice({ status: "allowed_warning", rateLimitType: "five_hour", utilization: 1 })?.message, "Claude rate limit warning: 100% used (five_hour)");
 });
 
+test("Extra Usage near its cap warns only if not explicitly inactive", () => {
+	const warning = { status: "allowed_warning", rateLimitType: "overage", utilization: 0.89 };
+	assert.equal(rateLimitNotice({ ...warning, isUsingOverage: false }), null);
+	assert.equal(rateLimitNotice({ ...warning, overageInUse: false }), null);
+	assert.match(rateLimitNotice({ ...warning, isUsingOverage: true }).message, /89% used \(overage\)/);
+});
+
 test("rejected always surfaces, regardless of utilization", () => {
 	const notice = rateLimitNotice({ status: "rejected", rateLimitType: "seven_day", resetsAt: 1_783_432_800 });
 	assert.equal(notice?.level, "warning");

@@ -2,7 +2,7 @@
 // transitively imports Bun-only OMP runtime modules.
 import { afterAll, beforeAll, expect, mock, test } from "bun:test";
 import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
-import { calculateContextTokens, DEFAULT_COMPACTION_SETTINGS, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
+import { calculateContextTokens, DEFAULT_COMPACTION_SETTINGS, generateSummary, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
 import { isUsageBackedContextOverflow } from "@oh-my-pi/pi-ai/error";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { Settings, withActiveSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -204,6 +204,82 @@ async function* answer(request: QueryRequest) {
 	yield { type: "system", subtype: "init", session_id: "test-session" };
 	yield { type: "result", subtype: "success", is_error: false, result: request.options.resume ? "resumed" : "answered" };
 }
+
+test("OMP can request an isolated compaction summary even while a live Claude request owns the session", async () => {
+	const options = useProvider("summary");
+	const started = gate();
+	const release = gate();
+	queryPlan = async function* (request) {
+		if (request.options.persistSession === false) {
+			if (request.options.resume || request.options.mcpServers || request.options.tools?.length ||
+				!request.options.strictMcpConfig || request.options.settingSources?.length !== 0 ||
+				typeof request.prompt !== "string" || !request.prompt.includes("earlier work")) {
+				throw new Error("Summary did not use its isolated input");
+			}
+			yield { type: "result", subtype: "success", is_error: false, result: "Summary of earlier work", usage: {
+				input_tokens: 20, output_tokens: 5, cache_read_input_tokens: 10, cache_creation_input_tokens: 0,
+			} };
+			return;
+		}
+		if (request.prompt !== "keep this turn") throw new Error("Summary was sent as a live turn");
+		started.open();
+		await release.promise;
+		yield* answer(request);
+	};
+	try {
+		const live = __test.streamClaudeAgentSdk(model, { messages: [user("keep this turn")] }, options).result();
+		await started.promise;
+		expect(await generateSummary([user("earlier work")], model, 4096, "unused", undefined, undefined, undefined, {
+			...options,
+			async completeImpl(summaryModel, context, requestOptions) {
+				const result = await __test.streamClaudeAgentSdk(summaryModel, context, { ...requestOptions, cwd: options.cwd }).result();
+				expect(result.usage.totalTokens).toBe(35);
+				return result;
+			},
+		})).toBe("Summary of earlier work");
+		release.open();
+		expect(textOf(await live)).toBe("answered");
+	} finally {
+		release.open();
+		queryPlan = undefined;
+	}
+});
+
+test("unchanged quota warnings are shown once across Claude requests, not across resets or blocks", async () => {
+	const options = useProvider("quota-warning");
+	const notices: string[] = [];
+	let beforeRequest: (event: { payload: unknown }, ctx: unknown) => void = () => {};
+	activate({
+		on(event: string, handler: typeof beforeRequest) {
+			if (event === "before_provider_request") beforeRequest = handler;
+		},
+		registerProvider() {},
+		registerTool() {},
+	} as unknown as ExtensionAPI);
+	const warning = { status: "allowed_warning", rateLimitType: "five_hour", utilization: 0.85, resetsAt: 1_800_000_000 };
+	let quota = warning;
+	queryPlan = async function* (request) {
+		yield { type: "rate_limit_event", rate_limit_info: { ...warning, rateLimitType: "overage", utilization: 0.89, isUsingOverage: false } };
+		yield { type: "rate_limit_event", rate_limit_info: quota };
+		yield* answer(request);
+	};
+	try {
+		for (const info of [warning, warning, { ...warning, resetsAt: warning.resetsAt + 3600 }, { ...warning, status: "rejected" }]) {
+			quota = info;
+			await __test.streamClaudeAgentSdk(model, { messages: [user("answer")] }, {
+				...options,
+				onPayload: payload => { beforeRequest({ payload }, { cwd: options.cwd, ui: { notify: (message: string) => notices.push(message) } }); },
+			}).result();
+		}
+		expect(notices.map(message => message.split(" — ")[0])).toEqual([
+			"Claude rate limit warning: 85% used (five_hour)",
+			"Claude rate limit warning: 85% used (five_hour)",
+			"Claude rate limited (five_hour)",
+		]);
+	} finally {
+		queryPlan = undefined;
+	}
+});
 
 test("prediction and recap fork with the main tool schemas but cannot execute tools", async () => {
 	const options = useProvider("main");
@@ -517,13 +593,16 @@ test("the native close boundary rebuilds /fresh history and does not resurrect /
 	}
 });
 
-test("Claude can discover OMP tool commands through its bridged bash tool", async () => {
+test.each([
+	"Each listed tool is also a command in `bash`: run `<tool> --help`.",
+	"The commands documented below (not the Tool Inventory above) run inside `bash`: `<tool-name> <positional> [--flag value]`; `<tool-name> --help` prints usage derived from its schema.",
+])("Claude can discover OMP tool commands through its bridged bash tool (%s)", async leadIn => {
 	const options = useProvider("tool-commands");
 	const context: Context = {
 		messages: [user("find the mounted tools")],
 		tools: [{ name: "bash", description: "Run a shell command", parameters: { type: "object", properties: {} } }] as Context["tools"],
 		systemPrompt: [
-			"# Tool Commands\nEach listed tool is also a command in `bash`: run `<tool> --help`.\n\n## More commands (help on demand)\n- `ast` — Search syntax trees\n\n⁂ Tool Policy\nUnrelated host policy",
+			`# Tool Commands\n${leadIn}\n\n## More commands (help on demand)\n- \`ast\` — Search syntax trees\n\n⁂ Tool Policy\nUnrelated host policy`,
 			"<project-context>\nUnrelated project context\n</project-context>\n\n## MCP Tool Commands\n\nRun each as a command with the bash tool.\n- fixture search → `mcp__fixture__search` — Search fixtures\n\n## MCP Server Instructions\nUnrelated server instructions",
 		],
 	};
