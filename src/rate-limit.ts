@@ -16,7 +16,7 @@ export interface RateLimitNotice {
 }
 
 // The SDK emits `allowed_warning` rate-limit events even at trivial utilization
-// (e.g. 1% of the seven_day window), so those are suppressed below the threshold;
+// (e.g. 1% of the seven_day window), so those are suppressed below the threshold.
 // Rejected quota events always surface, including when Extra Usage keeps the request running.
 export function rateLimitNotice(
 	info: RateLimitInfo | undefined,

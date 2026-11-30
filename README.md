@@ -210,7 +210,7 @@ OMP side requests such as composer predictions and recaps keep the bridged tool 
 Set `CLAUDE_BRIDGE_DEBUG=1` for detailed logs:
 
 - **Bridge log** — `~/.omp/agent/claude-bridge.log`: every provider call, session-sync decision, tool-result delivery, and Claude Code stderr. Override the path with `CLAUDE_BRIDGE_DEBUG_PATH`.
-- **Per-query CLI logs** — `~/.omp/agent/cc-cli-logs/<timestamp>-<tag>-<seq>.log`: the Claude Code subprocess's own debug stream, one file per query. Logs can contain tool output and private project data; share only redacted excerpts.
+- **Per-query CLI logs** — `~/.omp/agent/cc-cli-logs/<timestamp>-<tag>-<seq>.log`: the Claude Code subprocess's own debug stream, one file per query. Tags include `provider`, `continuation`, `compact-summary`, and `askclaude`. Logs can contain tool output and private project data; share only redacted excerpts.
 
 Prompt extraction diagnostics identify malformed OMP skills and tool-command sections without including their contents.
 
