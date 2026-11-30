@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.1]
+
+### Fixed
+- Let OMP schedule Claude compaction summaries outside the extension hook's 30-second timeout. Summaries still use an isolated Claude Code session.
+- Stop repeating unchanged Claude quota warnings and suppress Extra Usage warnings when Extra Usage is not active. Blocked requests still report their rate limit.
+- Forward Bash-mounted tool command descriptions from OMP 19.3 while retaining support for older OMP prompts.
+
 ## [0.16.0]
 
 ### Fixed

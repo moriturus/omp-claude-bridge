@@ -4,7 +4,7 @@ import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/s
 import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { compact, defaultConvertToLlm } from "@oh-my-pi/pi-agent-core/compaction";
+import { defaultConvertToLlm, SUMMARIZATION_SYSTEM_PROMPT } from "@oh-my-pi/pi-agent-core/compaction";
 import { createSdkMcpServer, query, type EffortLevel, type Options, type Query, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import * as tui from "@oh-my-pi/pi-tui";
@@ -224,14 +224,14 @@ async function runIsolatedSummary(
 	cwd: string,
 ): Promise<void> {
 	let sdkQuery: Query | undefined;
-	let wasAborted = false;
+	const signal = options?.signal;
 	const onAbort = () => {
-		wasAborted = true;
 		void sdkQuery?.interrupt().catch(() => {});
 		try { sdkQuery?.close(); } catch {}
 	};
 
 	try {
+		signal?.throwIfAborted();
 		const promptText = extractIsolatedSummaryPrompt(context.messages);
 		const claudeExecutable = loadConfig(cwd).provider?.pathToClaudeCodeExecutable;
 		debug(`compact summary: spawn model=${model.id} promptLen=${promptText.length}`);
@@ -249,19 +249,18 @@ async function runIsolatedSummary(
 				systemPrompt: context.systemPrompt,
 				model: model.id,
 				maxTurns: 1,
+				...(options?.disableReasoning || options?.forceReasoningOff ? { thinking: { type: "disabled" } } : {}),
 				...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
 				...makeCliDebugOptions("compact-summary"),
 			},
 		});
 
-		if (options?.signal) {
-			if (options.signal.aborted) onAbort();
-			else options.signal.addEventListener("abort", onAbort, { once: true });
-		}
+		signal?.addEventListener("abort", onAbort, { once: true });
 
 		let assistantText = "";
 		let finalText = "";
 		let errorText: string | undefined;
+		let usage: Extract<SDKMessage, { type: "result" }>["usage"] | undefined;
 		let firstEventLogged = false;
 
 		for await (const message of sdkQuery) {
@@ -269,7 +268,7 @@ async function runIsolatedSummary(
 				debug(`compact summary: first event type=${message.type}`);
 				firstEventLogged = true;
 			}
-			if (wasAborted) break;
+			if (signal?.aborted) break;
 
 			if (message.type === "assistant") {
 				for (const block of message.message.content) {
@@ -277,6 +276,7 @@ async function runIsolatedSummary(
 				}
 			} else if (message.type === "result") {
 				logServedContextWindow("compact summary", message, model);
+				usage = message.usage;
 				if (message.subtype === "success" && !message.is_error) {
 					finalText = message.result || assistantText;
 				} else {
@@ -285,13 +285,7 @@ async function runIsolatedSummary(
 			}
 		}
 
-		if (wasAborted) {
-			const output = newAssistantOutput(model, "", "aborted", "Operation aborted");
-			debug("compact summary: aborted");
-			stream.push({ type: "error", reason: "aborted", error: output });
-			stream.end();
-			return;
-		}
+		signal?.throwIfAborted();
 
 		const text = finalText || assistantText;
 		if (errorText || !text.trim()) {
@@ -303,24 +297,27 @@ async function runIsolatedSummary(
 		}
 
 		debug(`compact summary: done textLen=${text.length}`);
-		stream.push({ type: "done", reason: "stop", message: newAssistantOutput(model, text, "stop") });
+		const output = newAssistantOutput(model, text, "stop");
+		if (usage) updateUsage(output, usage, model);
+		stream.push({ type: "done", reason: "stop", message: output });
 		stream.end();
 	} catch (err) {
-		const msg = errorMessage(err);
-		debug("runIsolatedSummary threw; pushing terminal error", err);
-		stream.push({ type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
+		const reason = signal?.aborted ? "aborted" : "error";
+		const msg = reason === "aborted" ? "Operation aborted" : errorMessage(err);
+		if (reason === "aborted") debug("compact summary: aborted");
+		else debug("runIsolatedSummary threw; pushing terminal error", err);
+		stream.push({ type: "error", reason, error: newAssistantOutput(model, "", reason, msg) });
 		stream.end();
 	} finally {
-		options?.signal?.removeEventListener("abort", onAbort);
+		signal?.removeEventListener("abort", onAbort);
 		try { sdkQuery?.close(); } catch {}
 	}
 }
 
-function reinjectPriorCompactionFileOps(branchEntries: Array<{ type: string; details?: unknown }>, preparation: { fileOps: { read: Set<string>; edited: Set<string> } }): void {
-	const prior = [...branchEntries]
-		.reverse()
-		.find((entry): entry is CompactionEntry => entry.type === "compaction");
-	const details = prior?.details as { readFiles?: unknown; modifiedFiles?: unknown } | undefined;
+function reinjectPriorCompactionFileOps(branchEntries: readonly { type: string }[], preparation: { fileOps: { read: Set<string>; edited: Set<string> } }): void {
+	const prior = branchEntries.findLast((entry): entry is CompactionEntry => entry.type === "compaction");
+	if (!prior?.fromExtension) return;
+	const details = prior.details as { readFiles?: unknown; modifiedFiles?: unknown } | undefined;
 	if (!Array.isArray(details?.readFiles) || !Array.isArray(details?.modifiedFiles)) return;
 	for (const file of details.readFiles) preparation.fileOps.read.add(String(file));
 	for (const file of details.modifiedFiles) preparation.fileOps.edited.add(String(file));
@@ -420,6 +417,7 @@ class BridgeSession {
 	transcript?: SessionState;
 	current?: QueryContext;
 	ui?: ExtensionUIContext;
+	rateLimitWarnings?: Map<string | undefined, { message: string; resetsAt?: number }>;
 	protectSecrets?: boolean;
 
 	close(): void {
@@ -440,7 +438,7 @@ function secretsEnabled(cwd: string): boolean {
 function bashDescription(tool: Tool, systemPrompt: Context["systemPrompt"]): string {
 	// shortcut: read OMP's rendered command sections until the provider context exposes a structured catalog.
 	const host = systemPrompt?.[0] ?? "";
-	const commands = /^# Tool Commands\nEach listed tool is also a command in `[^`\n]+`: ([\s\S]*?)\n⁂ /m.exec(host)?.[1];
+	const commands = /^# Tool Commands\n(?:Each listed tool is also a command in|The commands documented below \(not the Tool Inventory above\) run inside) `[^`\n]+`: ([\s\S]*?)\n⁂ /m.exec(host)?.[1];
 	const project = systemPrompt?.findLast((block) => block.startsWith("<project-context>\n"));
 	const end = project?.lastIndexOf("\n</project-context>\n") ?? -1;
 	const projectAppend = end < 0 ? undefined : project?.slice(end);
@@ -748,9 +746,17 @@ async function consumeQuery(
 			if (message.type === "system" && message.subtype === "init") {
 				sessionId = message.session_id;
 			} else if (message.type === "rate_limit_event") {
-				const notice = rateLimitNotice(message.rate_limit_info);
-				debug("provider: rate limit", message.rate_limit_info);
-				if (notice) session.ui?.notify(notice.message, notice.level);
+				const info = message.rate_limit_info;
+				debug("provider: rate limit", info);
+				const notice = rateLimitNotice(info);
+				if (notice && session.ui) {
+					if (info.status === "allowed_warning" && session.rateLimitWarnings) {
+						const last = session.rateLimitWarnings.get(info.rateLimitType);
+						if (last?.message === notice.message && last.resetsAt === info.resetsAt) continue;
+						session.rateLimitWarnings.set(info.rateLimitType, { message: notice.message, resetsAt: info.resetsAt });
+					}
+					session.ui.notify(notice.message, notice.level);
+				}
 			} else if (message.type === "result") {
 				sawResult = true;
 				sessionId = message.session_id || sessionId;
@@ -786,6 +792,11 @@ function historyBoundary(messages: Context["messages"]): string | undefined {
 
 function streamClaudeAgentSdk(model: Model, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const stream = newAssistantMessageEventStream();
+	// OMP schedules and cancels these requests outside its 30s extension-hook budget.
+	if (context.systemPrompt?.length === 1 && context.systemPrompt[0] === SUMMARIZATION_SYSTEM_PROMPT) {
+		void runIsolatedSummary(model, context, options, stream, options?.cwd ?? process.cwd());
+		return stream;
+	}
 
 	const states = options?.providerSessionState;
 	const current = states?.get(PROVIDER_ID);
@@ -829,6 +840,7 @@ function streamClaudeAgentSdk(model: Model, context: Context, options?: SimpleSt
 	if (sideTurn) {
 		target.protectSecrets = owner.protectSecrets;
 		target.ui = owner.ui;
+		target.rateLimitWarnings = owner.rateLimitWarnings;
 		if (!run) target.transcript = owner.transcript;
 	}
 	const next = new QueryContext(context.messages);
@@ -1095,12 +1107,14 @@ export default function (pi: ExtensionAPI) {
 
 	const config = loadConfig(process.cwd());
 	let session: BridgeSession | undefined;
+	const rateLimitWarnings: NonNullable<BridgeSession["rateLimitWarnings"]> = new Map();
 	pi.on("before_provider_request", (event, ctx) => {
 		const payload = event.payload;
 		if (payload === null || typeof payload !== "object") return;
 		const owner = payloadSessions.get(payload);
 		if (!owner) return;
 		owner.ui = ctx.ui;
+		owner.rateLimitWarnings = rateLimitWarnings;
 		owner.protectSecrets = secretsEnabled(ctx.cwd);
 		session = owner;
 	});
@@ -1109,40 +1123,10 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_compact", () => { if (session) session.transcript = undefined; });
 	pi.on("session_tree", () => { if (session) session.transcript = undefined; });
 
-	pi.on("session_before_compact", async (event, ctx) => {
-		if (ctx.model?.baseUrl !== "claude-bridge") return undefined;
-		// The native path applies the session's secret obfuscator before sending the summary request.
-		if (secretsEnabled(ctx.cwd)) return undefined;
-		debug(
-			`session_before_compact: takeover isSplitTurn=${event.preparation.isSplitTurn} ` +
-			`messages=${event.preparation.messagesToSummarize.length} turnPrefix=${event.preparation.turnPrefixMessages.length}`,
-		);
-		try {
+	pi.on("session_before_compact", (event, ctx) => {
+		// Preserve file lists from compactions written by older bridge versions.
+		if (ctx.model?.baseUrl === PROVIDER_ID && !secretsEnabled(ctx.cwd)) {
 			reinjectPriorCompactionFileOps(event.branchEntries, event.preparation);
-			const compaction = await compact(
-				event.preparation,
-				ctx.model,
-				undefined,
-				event.customInstructions,
-				event.signal,
-				{
-					completeImpl: (model, context, options) => {
-						const stream = newAssistantMessageEventStream();
-						void runIsolatedSummary(model, context, options, stream, ctx.cwd);
-						return stream.result();
-					},
-				},
-			);
-			debug(`session_before_compact: takeover complete summaryLen=${compaction.summary.length}`);
-			return { compaction };
-		} catch (err) {
-			const msg = errorMessage(err);
-			debug("session_before_compact: takeover failed; cancelling to avoid native compact fallback", err);
-			ctx.ui?.notify?.(
-				`Claude bridge compact failed (${msg}); cancelled to avoid known hang. Retry, switch model, or reduce context.`,
-				"error",
-			);
-			return { cancel: true };
 		}
 	});
 
