@@ -2,6 +2,8 @@
 // transitively imports Bun-only OMP runtime modules.
 import { afterAll, beforeAll, expect, mock, test } from "bun:test";
 import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { calculateContextTokens, DEFAULT_COMPACTION_SETTINGS, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
+import { isUsageBackedContextOverflow } from "@oh-my-pi/pi-ai/error";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { Settings, withActiveSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
@@ -355,6 +357,25 @@ test("a compacted tool turn imports its result without feeding the old Claude qu
 	}
 });
 
+test("an unreported latest request does not inherit occupancy from an earlier request", async () => {
+	queryPlan = async function* () {
+		yield { type: "stream_event", event: { type: "message_start", message: {
+			id: "first", usage: { input_tokens: 2000, cache_read_input_tokens: 80_000, cache_creation_input_tokens: 8000 },
+		} } };
+		yield { type: "stream_event", event: { type: "message_delta", delta: {}, usage: { output_tokens: 2000 } } };
+		yield { type: "stream_event", event: { type: "message_start", message: { id: "latest", usage: {} } } };
+		yield { type: "stream_event", event: { type: "message_delta", delta: {}, usage: { output_tokens: 1000 } } };
+		yield { type: "result", subtype: "success", is_error: false, result: "done" };
+	};
+	try {
+		const outcome = await __test.streamClaudeAgentSdk(model, { messages: [user("check context")] }).result();
+		expect(outcome.usage.contextTokens).toBeUndefined();
+		expect(outcome.usage.totalTokens).toBe(93_000);
+	} finally {
+		queryPlan = undefined;
+	}
+});
+
 test.each(["assistant", "stream_event"])("the SDK result supplies missing final answer text after an external tool (%s)", async (kind) => {
 	queryPlan = async function* () {
 		yield { type: "assistant", message: { id: "external", content: [
@@ -565,11 +586,16 @@ test("a skipped MCP call cannot shift another result; external tools and steerin
 	const first = user("check both");
 	const options = useProvider("tools");
 	const tools = [{ name: "read", description: "Read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }] as Context["tools"];
+	const pricedModel = { ...model, cost: { input: 1, output: 10, cacheRead: 2, cacheWrite: 3 } };
 	const sent: SDKUserMessage[] = [];
 	const observed = Promise.withResolvers<unknown>();
 	queryPlan = async function* (request) {
 		if (typeof request.prompt !== "string") {
 			for await (const message of request.prompt) sent.push(message);
+			yield { type: "stream_event", event: { type: "message_start", message: {
+				id: "steering", usage: { input_tokens: 1000, cache_read_input_tokens: 98_000 },
+			} } };
+			yield { type: "stream_event", event: { type: "message_delta", delta: {}, usage: { output_tokens: 1000 } } };
 			yield { type: "result", subtype: "success", is_error: false, result: "steered" };
 			return;
 		}
@@ -591,12 +617,16 @@ test("a skipped MCP call cannot shift another result; external tools and steerin
 		if (!server || !("instance" in server)) throw new Error("Expected an SDK MCP server");
 		const instance = server.instance as unknown as { tools: { handler(input: object): Promise<unknown> }[] };
 		observed.resolve(await instance.tools[0].handler(decision.updatedInput ?? {}));
+		yield { type: "stream_event", event: { type: "message_start", message: {
+			id: "after-tool", usage: { input_tokens: 2000, cache_read_input_tokens: 80_000, cache_creation_input_tokens: 8000 },
+		} } };
+		yield { type: "stream_event", event: { type: "message_delta", delta: {}, usage: { output_tokens: 2000 } } };
 		const replay = await Promise.race([instance.tools[0].handler(decision.updatedInput ?? {}), setImmediate("pending")]);
 		expect(replay).toMatchObject({ isError: true });
 		yield { type: "result", subtype: "success", is_error: false, result: "original, " };
 	};
 	try {
-		const toolTurn = await __test.streamClaudeAgentSdk(model, { messages: [first], tools }, options).result();
+		const toolTurn = await __test.streamClaudeAgentSdk(pricedModel, { messages: [first], tools }, options).result();
 		expect(toolTurn.content.map((block) => block.type === "toolCall" && block.id)).toEqual(["skipped", "accepted"]);
 		const messages: Context["messages"] = [
 			first, toolTurn,
@@ -605,9 +635,17 @@ test("a skipped MCP call cannot shift another result; external tools and steerin
 			user("first steer", 4),
 			{ role: "user", content: [{ type: "image", mimeType: "image/png", data: "aGk=" }, { type: "text", text: "second steer" }], timestamp: 5 },
 		];
-		const final = await __test.streamClaudeAgentSdk(model, { messages, tools }, options).result();
+		const final = await __test.streamClaudeAgentSdk(pricedModel, { messages, tools }, options).result();
 		expect(await observed.promise).toMatchObject({ content: [{ type: "text", text: "right result" }] });
 		expect(textOf(final)).toBe("original, steered");
+		expect(final.usage).toMatchObject({ input: 3000, output: 3000, cacheRead: 178_000, cacheWrite: 8000, totalTokens: 192_000 });
+		expect(final.usage.cost.total).toBeCloseTo(0.413, 8);
+		const contextTokens = calculateContextTokens(final.usage);
+		expect(contextTokens).toBe(100_000);
+		expect(shouldCompact(contextTokens, model.contextWindow, { ...DEFAULT_COMPACTION_SETTINGS, thresholdTokens: 150_000 })).toBe(false);
+		expect(shouldCompact(contextTokens, model.contextWindow, { ...DEFAULT_COMPACTION_SETTINGS, thresholdTokens: 99_999 })).toBe(true);
+		expect(isUsageBackedContextOverflow(final, 100_000)).toBe(false);
+		expect(isUsageBackedContextOverflow(final, 99_999)).toBe(true);
 		expect(sent[0]?.message.content).toEqual([
 			{ type: "text", text: "first steer" },
 			{ type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } },

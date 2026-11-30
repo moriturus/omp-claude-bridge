@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.0]
+
+### Fixed
+- Prevent early OMP compaction by measuring context from the latest Claude request while retaining cumulative token and cost totals.
+- Distinguish a Claude subscription limit that continues into Extra Usage from a request blocked by a rate limit.
+
 ## [0.15.1]
 
 ### Changed

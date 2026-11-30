@@ -522,13 +522,18 @@ function updateUsage(output: AssistantMessage, usage: {
 	const reasoning = usage.reasoning_tokens ?? usage.thinking_tokens;
 	if (reasoning != null) (output.usage as typeof output.usage & { reasoning?: number }).reasoning = reasoning;
 	output.usage.totalTokens = output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+	const promptTokens = output.usage.input + output.usage.cacheRead + output.usage.cacheWrite;
+	const requestInput = promptTokens - ((base?.input ?? 0) + (base?.cacheRead ?? 0) + (base?.cacheWrite ?? 0));
+	// OMP sizes context from the latest request, not the billable totals across requests.
+	if (output.usage.contextTokens !== undefined || usage.input_tokens != null ||
+		usage.cache_read_input_tokens != null || usage.cache_creation_input_tokens != null) {
+		output.usage.contextTokens = requestInput + output.usage.output - (base?.output ?? 0);
+	}
 	calculateCost(model, output.usage);
 	if (DEBUG) {
-		const promptTokens = output.usage.input + output.usage.cacheRead + output.usage.cacheWrite;
-		const requestInput = promptTokens - ((base?.input ?? 0) + (base?.cacheRead ?? 0) + (base?.cacheWrite ?? 0));
 		const cachePct = promptTokens > 0 ? Math.round(output.usage.cacheRead / promptTokens * 100) : 0;
 		const reasoningText = reasoning != null ? ` reasoning=${reasoning}` : "";
-		debug(`usage: requestInput=${requestInput} cumulativeTotal=${output.usage.totalTokens} cumulativeIn=${output.usage.input} cumulativeOut=${output.usage.output} cumulativeCacheRead=${output.usage.cacheRead} cumulativeCacheWrite=${output.usage.cacheWrite} cumulativeCachePct=${cachePct}%${reasoningText} model=${model.id}`);
+		debug(`usage: requestInput=${requestInput} contextTokens=${output.usage.contextTokens ?? "unknown"} cumulativeTotal=${output.usage.totalTokens} cumulativeIn=${output.usage.input} cumulativeOut=${output.usage.output} cumulativeCacheRead=${output.usage.cacheRead} cumulativeCacheWrite=${output.usage.cacheWrite} cumulativeCachePct=${cachePct}%${reasoningText} model=${model.id}`);
 	}
 }
 
@@ -621,6 +626,7 @@ function processStreamEvent(
 	if (event.type === "message_start") {
 		run.streamedMessageId = event.message.id;
 		run.usageBase = { ...output.usage };
+		output.usage.contextTokens = undefined;
 		updateUsage(output, event.message.usage, model, run.usageBase);
 		return;
 	}
