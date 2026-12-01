@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.2]
+
+### Fixed
+- Deliver parent-agent IRC instructions before Claude can pick another tool, without losing completed tool results.
+
 ## [0.16.1]
 
 ### Fixed
