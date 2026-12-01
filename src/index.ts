@@ -804,27 +804,37 @@ function streamClaudeAgentSdk(model: Model, context: Context, options?: SimpleSt
 	let run = owner.current;
 	const sideTurn = options?.parentSessionId !== undefined &&
 		options.sessionId?.startsWith(`${options.parentSessionId}:side:`) === true;
-	// A committed OMP rewrite replaces the history, not the SDK query paused on tools.
-	if (!sideTurn && run?.turnToolCallIds.size && !run.currentPiStream &&
-		historyBoundary(context.messages) !== historyBoundary(run.latestMessages)) {
-		debug("provider: restarting SDK query after history rewrite");
-		run.abort();
-		run = undefined;
-	}
+	let parentSteerFrom: number | undefined;
 	if (!sideTurn && run?.turnToolCallIds.size && !run.currentPiStream) {
 		const { results, stopIdx } = _extractAllToolResults(context.messages);
-		const matching = results.filter((r) => r.toolCallId && run.turnToolCallIds.has(r.toolCallId));
-		if (matching.length) {
-			startTurn(run, model, stream);
-			run.setAbortSignal(options?.signal);
-			if (!run.currentPiStream) return stream;
-			run.latestMessages = context.messages;
-			for (let i = stopIdx + 1; i < context.messages.length; i++) {
-				const message = context.messages[i];
-				if (message.role !== "toolResult") run.deferredMessages.push(message);
+		for (let i = stopIdx + 1; i < context.messages.length; i++) {
+			const message = context.messages[i];
+			if (message.role === "user" && message.parentIrc) {
+				parentSteerFrom = stopIdx + 1;
+				break;
 			}
-			run.deliverToolResults(matching);
-			return stream;
+		}
+		const rewritten = historyBoundary(context.messages) !== historyBoundary(run.latestMessages);
+		if (rewritten || parentSteerFrom !== undefined) {
+			// Don't let the old query choose another tool before it sees the parent's instruction.
+			debug(rewritten ? "provider: restarting SDK query after history rewrite" : "provider: restarting SDK query for parent IRC");
+			run.abort();
+			run = undefined;
+		} else {
+			const ids = run.turnToolCallIds;
+			const matching = results.filter((r) => r.toolCallId && ids.has(r.toolCallId));
+			if (matching.length) {
+				startTurn(run, model, stream);
+				run.setAbortSignal(options?.signal);
+				if (!run.currentPiStream) return stream;
+				run.latestMessages = context.messages;
+				for (let i = stopIdx + 1; i < context.messages.length; i++) {
+					const message = context.messages[i];
+					if (message.role !== "toolResult") run.deferredMessages.push(message);
+				}
+				run.deliverToolResults(matching);
+				return stream;
+			}
 		}
 	}
 
@@ -846,7 +856,7 @@ function streamClaudeAgentSdk(model: Model, context: Context, options?: SimpleSt
 	const next = new QueryContext(context.messages);
 	startTurn(next, model, stream);
 	target.current = next;
-	void runProvider(model, context, options, target, next, Boolean(states) && !run && !sideTurn, sideTurn);
+	void runProvider(model, context, options, target, next, Boolean(states) && !run && !sideTurn, sideTurn, parentSteerFrom);
 	return stream;
 }
 
@@ -858,6 +868,7 @@ async function runProvider(
 	run: QueryContext,
 	bridgeTools: boolean,
 	sideTurn: boolean,
+	parentSteerFrom: number | undefined,
 ): Promise<void> {
 	let running: Query | undefined;
 	let aborted = false;
@@ -892,19 +903,26 @@ async function runProvider(
 		);
 		// Keep the schemas for the cache prefix without forwarding SDK tool calls to OMP.
 		if (!bridgeTools) customToolNameToPi.clear();
-		let priorCount = context.messages.length;
-		while (priorCount > 0) {
-			const role = context.messages[priorCount - 1].role;
-			if (role === "assistant" || role === "toolResult") break;
-			priorCount--;
+		const messages = context.messages;
+		let promptStart = parentSteerFrom ?? messages.length;
+		if (parentSteerFrom === undefined) {
+			while (promptStart > 0) {
+				const role = messages[promptStart - 1].role;
+				if (role === "assistant" || role === "toolResult") break;
+				promptStart--;
+			}
 		}
-		let prompt = promptFromMessages(context.messages.slice(priorCount));
-		if (!prompt) {
-			priorCount = context.messages.length;
-			prompt = "Continue from the conversation above.";
+		const priorMessages = messages.slice(0, promptStart);
+		const input: Context["messages"] = [];
+		// Keep parallel tool results paired in history even if OMP inserted a steer between them.
+		for (let i = promptStart; i < messages.length; i++) {
+			const message = messages[i];
+			(message.role === "toolResult" ? priorMessages : input).push(message);
 		}
+		const userPrompt = promptFromMessages(input);
+		let prompt = userPrompt ?? "Continue from the conversation above.";
 		const previous = protectSecrets ? undefined : session.transcript;
-		let sessionId = prepareSession(previous, context.messages.slice(0, priorCount), cwd, {
+		let sessionId = prepareSession(previous, userPrompt ? priorMessages : messages, cwd, {
 			customToolNameToSdk,
 			modelId: model.id,
 			hooks: {

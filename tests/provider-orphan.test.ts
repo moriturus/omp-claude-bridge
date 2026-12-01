@@ -374,31 +374,42 @@ test.each([false, true])("tool continuation cancels before or after dispatch (al
 	}
 });
 
-test("a compacted tool turn imports its result without feeding the old Claude query", async () => {
-	const options = useProvider("compact-continuation");
+test.each(["compacted", "redirected by parent IRC"] as const)("a tool turn %s imports its results without feeding the old Claude query", async (kind) => {
+	const compacted = kind === "compacted";
+	const options = useProvider(kind);
 	const tools = [{ name: "read", description: "Read", parameters: { type: "object", properties: {} } }] as Context["tools"];
 	const intro: Context["messages"][number] = { role: "developer", content: [{ type: "text", text: "persistent instructions" }], timestamp: 1 };
+	const stop = '[Wait interrupted by message]\n<irc from="parent" agent="Main">\nStop after this result.\n</irc>';
 	const waiting = gate();
 	const oldResult = Promise.withResolvers<unknown>();
-	queryPlan = async function* ({ options: sdk }) {
+	queryPlan = async function* ({ options: sdk, prompt }) {
 		if (sdk.resume) {
+			expect(sdk.resume).not.toBe("old-uncompacted-session");
 			const transcript = readFileSync(getSessionPath(sdk.resume, options.cwd, claudeDir), "utf8");
-			expect(transcript).toContain("summary of the earlier conversation");
-			expect(transcript).not.toContain("discarded full history");
+			expect(transcript).not.toContain(stop);
+			if (compacted) {
+				expect(transcript).toContain("summary of the earlier conversation");
+				expect(transcript).not.toContain("discarded full history");
+			} else {
+				expect(transcript).toContain("discarded full history");
+				expect(prompt).toBe(stop);
+			}
 			expect(transcript).toContain('"type":"tool_result"');
 			expect(transcript.match(/the actual file contents/g)).toHaveLength(1);
+			expect(transcript.match(/the other completed result/g)).toHaveLength(1);
 			expect(sdk.mcpServers?.["custom-tools"]).toBeDefined();
 			const events = [
 				{ id: "first", usage: { input_tokens: 3, cache_read_input_tokens: 20, cache_creation_input_tokens: 7 } },
 				{ id: "second", usage: { input_tokens: 2, cache_read_input_tokens: 40, cache_creation_input_tokens: 8 } },
 			];
 			for (const message of events) yield { type: "stream_event", event: { type: "message_start", message } };
-			yield { type: "result", subtype: "success", is_error: false, result: "answered from compacted history" };
+			yield { type: "result", subtype: "success", is_error: false, result: "answered from the rebuilt history" };
 			return;
 		}
 		yield { type: "system", subtype: "init", session_id: "old-uncompacted-session" };
 		yield { type: "assistant", message: { id: "call", content: [
 			{ type: "tool_use", id: "call_compact", name: "mcp__custom-tools__read", input: {} },
+			{ type: "tool_use", id: "call_parallel", name: "mcp__custom-tools__read", input: {} },
 		] } };
 		const decision = await sdk.canUseTool!("mcp__custom-tools__read", {}, {
 			signal: new AbortController().signal, toolUseID: "call_compact", mcpServer: { name: "custom-tools", source: "sdk" },
@@ -418,10 +429,14 @@ test("a compacted tool turn imports its result without feeding the old Claude qu
 		await waiting.promise;
 		const logOffset = readFileSync(debugPath, "utf8").length;
 		const summary = { ...user("summary of the earlier conversation", 3), role: "user" as const, historyRewriteAt: 3 };
-		const outcome = await __test.streamClaudeAgentSdk(model, { tools, messages: [intro, summary, call, {
+		const steer: Context["messages"][number] = { role: "user", content: stop, timestamp: 5, parentIrc: { from: "Main", body: "Stop after this result." } };
+		const messages: Context["messages"] = [intro, compacted ? summary : user("discarded full history", 2), call, {
 			role: "toolResult", toolCallId: "call_compact", toolName: "read", content: [{ type: "text", text: "the actual file contents" }], isError: false, timestamp: 4,
-		}] }, options).result();
-		expect(textOf(outcome)).toBe("answered from compacted history");
+		}];
+		if (!compacted) messages.push(steer);
+		messages.push({ role: "toolResult", toolCallId: "call_parallel", toolName: "read", content: [{ type: "text", text: "the other completed result" }], isError: false, timestamp: 6 });
+		const outcome = await __test.streamClaudeAgentSdk(model, { tools, messages }, options).result();
+		expect(textOf(outcome)).toBe("answered from the rebuilt history");
 		expect(await oldResult.promise).toMatchObject({ isError: true });
 		expect(outcome.usage.totalTokens).toBe(80);
 		const log = readFileSync(debugPath, "utf8").slice(logOffset);
