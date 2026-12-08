@@ -5,8 +5,11 @@ import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { calculateContextTokens, DEFAULT_COMPACTION_SETTINGS, generateSummary, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
 import { isUsageBackedContextOverflow } from "@oh-my-pi/pi-ai/error";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type { ContextEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
+import type { ContextEventResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { Settings, withActiveSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { AssistantMessage, Context, Model, ProviderSessionState } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import { getSessionPath } from "cc-session-io";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -374,12 +377,28 @@ test.each([false, true])("tool continuation cancels before or after dispatch (al
 	}
 });
 
-test.each(["compacted", "redirected by parent IRC"] as const)("a tool turn %s imports its results without feeding the old Claude query", async (kind) => {
+function convertIrcContext(messages: ContextEvent["messages"]): Context["messages"] {
+	let contextHandler: ((event: ContextEvent, ctx: { model: Model }) => ContextEventResult | undefined) | undefined;
+	activate({
+		on(name: string, handler: NonNullable<typeof contextHandler>) {
+			if (name === "context") contextHandler = handler;
+		},
+		registerProvider() {},
+		registerTool() {},
+	} as unknown as ExtensionAPI);
+	return convertToLlm(contextHandler?.({ type: "context", messages }, { model })?.messages ?? messages);
+}
+
+test.each(["compacted", "redirected by parent IRC", "redirected by peer IRC", "steered by the user"] as const)("a tool turn %s imports its results without feeding the old Claude query", async (kind) => {
 	const compacted = kind === "compacted";
+	const byUser = kind === "steered by the user";
+	const byPeer = kind === "redirected by peer IRC";
 	const options = useProvider(kind);
 	const tools = [{ name: "read", description: "Read", parameters: { type: "object", properties: {} } }] as Context["tools"];
 	const intro: Context["messages"][number] = { role: "developer", content: [{ type: "text", text: "persistent instructions" }], timestamp: 1 };
-	const stop = '[Wait interrupted by message]\n<irc from="parent" agent="Main">\nStop after this result.\n</irc>';
+	const stop = byPeer ? "Peer request: stop after this result." : '[Wait interrupted by message]\n<irc from="parent" agent="Main">\nStop after this result.\n</irc>';
+	const firstSteer = "Stop before running another tool.";
+	const secondSteer = "Check the attached image instead.";
 	const waiting = gate();
 	const oldResult = Promise.withResolvers<unknown>();
 	queryPlan = async function* ({ options: sdk, prompt }) {
@@ -387,12 +406,24 @@ test.each(["compacted", "redirected by parent IRC"] as const)("a tool turn %s im
 			expect(sdk.resume).not.toBe("old-uncompacted-session");
 			const transcript = readFileSync(getSessionPath(sdk.resume, options.cwd, claudeDir), "utf8");
 			expect(transcript).not.toContain(stop);
+			expect(transcript).not.toContain(firstSteer);
+			expect(transcript).not.toContain(secondSteer);
 			if (compacted) {
 				expect(transcript).toContain("summary of the earlier conversation");
 				expect(transcript).not.toContain("discarded full history");
 			} else {
 				expect(transcript).toContain("discarded full history");
-				expect(prompt).toBe(stop);
+				if (byUser) {
+					if (typeof prompt === "string") throw new Error("Expected a multimodal steer");
+					const [sent] = await Array.fromAsync(prompt);
+					expect(sent?.message.content).toEqual([
+						{ type: "text", text: firstSteer },
+						{ type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } },
+						{ type: "text", text: secondSteer },
+					]);
+				} else {
+					expect(prompt).toBe(stop);
+				}
 			}
 			expect(transcript).toContain('"type":"tool_result"');
 			expect(transcript.match(/the actual file contents/g)).toHaveLength(1);
@@ -429,13 +460,21 @@ test.each(["compacted", "redirected by parent IRC"] as const)("a tool turn %s im
 		await waiting.promise;
 		const logOffset = readFileSync(debugPath, "utf8").length;
 		const summary = { ...user("summary of the earlier conversation", 3), role: "user" as const, historyRewriteAt: 3 };
-		const steer: Context["messages"][number] = { role: "user", content: stop, timestamp: 5, parentIrc: { from: "Main", body: "Stop after this result." } };
-		const messages: Context["messages"] = [intro, compacted ? summary : user("discarded full history", 2), call, {
+		const steer: Context["messages"][number] = { role: "user", attribution: "agent", content: stop, timestamp: 5, parentIrc: { from: "Main", body: "Stop after this result." } };
+		const messages: ContextEvent["messages"] = [intro, compacted ? summary : user("discarded full history", 2), call, {
 			role: "toolResult", toolCallId: "call_compact", toolName: "read", content: [{ type: "text", text: "the actual file contents" }], isError: false, timestamp: 4,
 		}];
-		if (!compacted) messages.push(steer);
+		if (byUser) messages.push(user(firstSteer, 5));
+		else if (byPeer) messages.push({
+			role: "custom", customType: "irc:incoming", attribution: "agent", content: stop, display: true, timestamp: 5,
+			details: { id: "direct", from: "Peer", message: stop },
+		});
+		else if (!compacted) messages.push(steer);
 		messages.push({ role: "toolResult", toolCallId: "call_parallel", toolName: "read", content: [{ type: "text", text: "the other completed result" }], isError: false, timestamp: 6 });
-		const outcome = await __test.streamClaudeAgentSdk(model, { tools, messages }, options).result();
+		if (byUser) messages.push({
+			role: "user", content: [{ type: "image", mimeType: "image/png", data: "aGk=" }, { type: "text", text: secondSteer }], timestamp: 7,
+		});
+		const outcome = await __test.streamClaudeAgentSdk(model, { tools, messages: convertIrcContext(messages) }, options).result();
 		expect(textOf(outcome)).toBe("answered from the rebuilt history");
 		expect(await oldResult.promise).toMatchObject({ isError: true });
 		expect(outcome.usage.totalTokens).toBe(80);
@@ -673,7 +712,7 @@ test("malformed OMP prompt sections are logged without appending their contents"
 	}
 });
 
-test("a skipped MCP call cannot shift another result; external tools and steering stay on their own paths", async () => {
+test("a skipped MCP call cannot shift another result; external tools and deferred notices stay on their own paths", async () => {
 	const source = { name: "custom-tools", source: "sdk" };
 	const local = "mcp__custom-tools__read";
 	const input = { path: "example.txt" };
@@ -681,16 +720,22 @@ test("a skipped MCP call cannot shift another result; external tools and steerin
 	const options = useProvider("tools");
 	const tools = [{ name: "read", description: "Read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }] as Context["tools"];
 	const pricedModel = { ...model, cost: { input: 1, output: 10, cacheRead: 2, cacheWrite: 3 } };
-	const sent: SDKUserMessage[] = [];
 	const observed = Promise.withResolvers<unknown>();
 	queryPlan = async function* (request) {
 		if (typeof request.prompt !== "string") {
-			for await (const message of request.prompt) sent.push(message);
+			expect(request.options.resume).toBe("mcp-test-session");
+			const [sent] = await Array.fromAsync(request.prompt);
+			expect(sent?.message.content).toEqual([
+				{ type: "text", text: "deferred notice" },
+				{ type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } },
+				{ type: "text", text: "IRC broadcast" },
+				{ type: "text", text: "IRC progress" },
+			]);
 			yield { type: "stream_event", event: { type: "message_start", message: {
-				id: "steering", usage: { input_tokens: 1000, cache_read_input_tokens: 98_000 },
+				id: "notice", usage: { input_tokens: 1000, cache_read_input_tokens: 98_000 },
 			} } };
 			yield { type: "stream_event", event: { type: "message_delta", delta: {}, usage: { output_tokens: 1000 } } };
-			yield { type: "result", subtype: "success", is_error: false, result: "steered" };
+			yield { type: "result", subtype: "success", is_error: false, result: "notice received" };
 			return;
 		}
 		yield { type: "system", subtype: "init", session_id: "mcp-test-session" };
@@ -722,16 +767,20 @@ test("a skipped MCP call cannot shift another result; external tools and steerin
 	try {
 		const toolTurn = await __test.streamClaudeAgentSdk(pricedModel, { messages: [first], tools }, options).result();
 		expect(toolTurn.content.map((block) => block.type === "toolCall" && block.id)).toEqual(["skipped", "accepted"]);
-		const messages: Context["messages"] = [
+		const messages = convertIrcContext([
 			first, toolTurn,
 			{ role: "toolResult", toolCallId: "skipped", toolName: "read", content: [{ type: "text", text: "different result" }], isError: true, timestamp: 2 },
 			{ role: "toolResult", toolCallId: "accepted", toolName: "read", content: [{ type: "text", text: "right result" }], isError: false, timestamp: 3 },
-			user("first steer", 4),
-			{ role: "user", content: [{ type: "image", mimeType: "image/png", data: "aGk=" }, { type: "text", text: "second steer" }], timestamp: 5 },
-		];
+			{ role: "developer", content: "deferred notice", timestamp: 4 },
+			{ role: "user", attribution: "agent", content: [{ type: "image", mimeType: "image/png", data: "aGk=" }], timestamp: 4 },
+			{ role: "custom", customType: "irc:incoming", attribution: "agent", content: "IRC broadcast", display: true, timestamp: 5,
+				details: { id: "broadcast", from: "Peer", broadcast: true } },
+			{ role: "custom", customType: "irc:incoming", attribution: "agent", content: "IRC progress", display: true, timestamp: 6,
+				details: { id: "progress", from: "Peer", progress: true } },
+		]);
 		const final = await __test.streamClaudeAgentSdk(pricedModel, { messages, tools }, options).result();
 		expect(await observed.promise).toMatchObject({ content: [{ type: "text", text: "right result" }] });
-		expect(textOf(final)).toBe("original, steered");
+		expect(textOf(final)).toBe("original, notice received");
 		expect(final.usage).toMatchObject({ input: 3000, output: 3000, cacheRead: 178_000, cacheWrite: 8000, totalTokens: 192_000 });
 		expect(final.usage.cost.total).toBeCloseTo(0.413, 8);
 		const contextTokens = calculateContextTokens(final.usage);
@@ -740,11 +789,6 @@ test("a skipped MCP call cannot shift another result; external tools and steerin
 		expect(shouldCompact(contextTokens, model.contextWindow, { ...DEFAULT_COMPACTION_SETTINGS, thresholdTokens: 99_999 })).toBe(true);
 		expect(isUsageBackedContextOverflow(final, 100_000)).toBe(false);
 		expect(isUsageBackedContextOverflow(final, 99_999)).toBe(true);
-		expect(sent[0]?.message.content).toEqual([
-			{ type: "text", text: "first steer" },
-			{ type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } },
-			{ type: "text", text: "second steer" },
-		]);
 	} finally {
 		queryPlan = undefined;
 	}

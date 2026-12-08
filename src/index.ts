@@ -430,6 +430,7 @@ class BridgeSession {
 // The host's onPayload callback dispatches to the extension runner for the
 // requesting session, including after /fresh changes the provider-facing ID.
 const payloadSessions = new WeakMap<object, BridgeSession>();
+const ircInterrupt = Symbol("omp-irc-interrupt");
 
 function secretsEnabled(cwd: string): boolean {
 	return cfgSecretsEnabled.get(findScopedSettings(cwd) ?? Settings.isolated());
@@ -804,20 +805,21 @@ function streamClaudeAgentSdk(model: Model, context: Context, options?: SimpleSt
 	let run = owner.current;
 	const sideTurn = options?.parentSessionId !== undefined &&
 		options.sessionId?.startsWith(`${options.parentSessionId}:side:`) === true;
-	let parentSteerFrom: number | undefined;
+	let steerFrom: number | undefined;
 	if (!sideTurn && run?.turnToolCallIds.size && !run.currentPiStream) {
 		const { results, stopIdx } = _extractAllToolResults(context.messages);
+		// OMP wraps steering as user input, but also uses that role for agent notices with images.
 		for (let i = stopIdx + 1; i < context.messages.length; i++) {
 			const message = context.messages[i];
-			if (message.role === "user" && message.parentIrc) {
-				parentSteerFrom = stopIdx + 1;
+			if (message.role === "user" && (ircInterrupt in message || message.parentIrc || message.attribution !== "agent")) {
+				steerFrom = stopIdx + 1;
 				break;
 			}
 		}
 		const rewritten = historyBoundary(context.messages) !== historyBoundary(run.latestMessages);
-		if (rewritten || parentSteerFrom !== undefined) {
-			// Don't let the old query choose another tool before it sees the parent's instruction.
-			debug(rewritten ? "provider: restarting SDK query after history rewrite" : "provider: restarting SDK query for parent IRC");
+		if (rewritten || steerFrom !== undefined) {
+			// Giving the old query its tool results would let it continue without the steer.
+			debug(rewritten ? "provider: restarting SDK query after history rewrite" : "provider: restarting SDK query for steering");
 			run.abort();
 			run = undefined;
 		} else {
@@ -856,7 +858,7 @@ function streamClaudeAgentSdk(model: Model, context: Context, options?: SimpleSt
 	const next = new QueryContext(context.messages);
 	startTurn(next, model, stream);
 	target.current = next;
-	void runProvider(model, context, options, target, next, Boolean(states) && !run && !sideTurn, sideTurn, parentSteerFrom);
+	void runProvider(model, context, options, target, next, Boolean(states) && !run && !sideTurn, sideTurn, steerFrom);
 	return stream;
 }
 
@@ -868,7 +870,7 @@ async function runProvider(
 	run: QueryContext,
 	bridgeTools: boolean,
 	sideTurn: boolean,
-	parentSteerFrom: number | undefined,
+	steerFrom: number | undefined,
 ): Promise<void> {
 	let running: Query | undefined;
 	let aborted = false;
@@ -904,8 +906,8 @@ async function runProvider(
 		// Keep the schemas for the cache prefix without forwarding SDK tool calls to OMP.
 		if (!bridgeTools) customToolNameToPi.clear();
 		const messages = context.messages;
-		let promptStart = parentSteerFrom ?? messages.length;
-		if (parentSteerFrom === undefined) {
+		let promptStart = steerFrom ?? messages.length;
+		if (steerFrom === undefined) {
 			while (promptStart > 0) {
 				const role = messages[promptStart - 1].role;
 				if (role === "assistant" || role === "toolResult") break;
@@ -1135,6 +1137,28 @@ export default function (pi: ExtensionAPI) {
 		owner.rateLimitWarnings = rateLimitWarnings;
 		owner.protectSecrets = secretsEnabled(ctx.cwd);
 		session = owner;
+	});
+	pi.on("context", ({ messages }, ctx) => {
+		if (ctx.model?.provider !== PROVIDER_ID) return;
+		let marked: typeof messages | undefined;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i];
+			if (message.role === "assistant") break;
+			if (message.role !== "custom" || message.customType !== "irc:incoming" || message.excludeFromContext) continue;
+			const details = message.details;
+			if (!details || typeof details !== "object" || !("id" in details) || typeof details.id !== "string" ||
+				("broadcast" in details && details.broadcast === true) || ("progress" in details && details.progress === true)) continue;
+			// OMP drops custom IRC metadata when it converts the record to user input.
+			const userMessage = {
+				role: "user" as const,
+				content: typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content,
+				timestamp: message.timestamp,
+				attribution: "agent" as const,
+				[ircInterrupt]: true,
+			};
+			(marked ??= messages.slice())[i] = userMessage;
+		}
+		if (marked) return { messages: marked };
 	});
 	// OMP owns transport disposal on clear/fresh, switch and shutdown. Tree
 	// navigation and compaction can rewrite history without disposing it.
