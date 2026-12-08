@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.3]
+
+### Fixed
+- Apply steering messages sent during OMP tool execution before Claude chooses its next action, without losing completed tool results.
+- Deliver direct agent-to-agent IRC before Claude chooses its next action after an OMP tool returns. Peer broadcasts and progress notices keep their existing delivery.
+
 ## [0.16.2]
 
 ### Fixed
