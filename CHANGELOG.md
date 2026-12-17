@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.4]
+
+### Fixed
+- Restore `AGENTS.md` forwarding and Claude Code settings loading when OMP's Hide Secrets is set to Off.
+- With Hide Secrets set to Auto, pass OMP's loaded project instructions to Claude without letting Claude reload local files or bypass protection for pasted and `@s:` secrets.
+
 ## [0.16.3]
 
 ### Fixed
