@@ -154,7 +154,7 @@ You can also bake it into a skill or AGENTS.md, e.g. *"Always call AskClaude to 
 
 `read` exposes `Read`, `Glob`, `Grep`, `WebFetch`, and `WebSearch`. `none` exposes no tools. Both modes skip Claude Code user and project settings and treat the prompt literally, without file-mention or slash-command expansion. `full` can use write and shell tools as permitted by Claude Code settings; the bridge does not bypass those permissions.
 
-When OMP's secret protection (`secrets.enabled`) is on, AskClaude is unavailable because its separate SDK request cannot use the session's secret obfuscator. The bridge skips raw `AGENTS.md` and Claude Code filesystem settings and rebuilds history from OMP at each new turn rather than resuming a potentially stale Claude transcript. OMP runs compaction and applies its own secret protection before sending summary requests.
+When OMP's Hide Secrets (`secrets.enabled`) is set to Auto or On (or enabled in older versions), AskClaude is unavailable because its separate SDK request cannot use the session's secret obfuscator. The bridge skips Claude Code filesystem settings and rebuilds history from OMP at each new turn rather than resuming a potentially stale Claude transcript. In Auto, Claude gets the project instructions already loaded by OMP without re-reading `AGENTS.md` or `CLAUDE.md`. In On, the bridge omits those instructions. OMP runs compaction and applies its own secret protection before sending summary requests.
 
 ## Configuration reference
 

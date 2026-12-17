@@ -413,12 +413,14 @@ function mapToolArgs(
 
 // --- Provider helpers: tool resolution ---
 
+type SecretMode = "off" | "auto" | "on";
+
 class BridgeSession {
 	transcript?: SessionState;
 	current?: QueryContext;
 	ui?: ExtensionUIContext;
 	rateLimitWarnings?: Map<string | undefined, { message: string; resetsAt?: number }>;
-	protectSecrets?: boolean;
+	secretMode?: SecretMode;
 
 	close(): void {
 		this.current?.abort();
@@ -432,8 +434,18 @@ class BridgeSession {
 const payloadSessions = new WeakMap<object, BridgeSession>();
 const ircInterrupt = Symbol("omp-irc-interrupt");
 
-function secretsEnabled(cwd: string): boolean {
-	return cfgSecretsEnabled.get(findScopedSettings(cwd) ?? Settings.isolated());
+function secretMode(cwd: string): SecretMode {
+	// Older OMP hosts return a boolean.
+	const mode: unknown = cfgSecretsEnabled.get(findScopedSettings(cwd) ?? Settings.isolated());
+	if (mode === false || mode === "off") return "off";
+	return mode === "auto" ? "auto" : "on";
+}
+
+function extractProjectInstructions(systemPrompt: Context["systemPrompt"]): string | undefined {
+	const block = systemPrompt?.findLast((part) => part.startsWith("<project-context>\n"));
+	const close = "\n</project-context>";
+	const end = block?.lastIndexOf(close) ?? -1;
+	return end < 0 ? undefined : block?.slice(0, end + close.length);
 }
 
 function bashDescription(tool: Tool, systemPrompt: Context["systemPrompt"]): string {
@@ -850,7 +862,7 @@ function streamClaudeAgentSdk(model: Model, context: Context, options?: SimpleSt
 	// Side prompts must not append to the main transcript or replace its cursor.
 	const target = run || sideTurn ? new BridgeSession() : owner;
 	if (sideTurn) {
-		target.protectSecrets = owner.protectSecrets;
+		target.secretMode = owner.secretMode;
 		target.ui = owner.ui;
 		target.rateLimitWarnings = owner.rateLimitWarnings;
 		if (!run) target.transcript = owner.transcript;
@@ -898,7 +910,8 @@ async function runProvider(
 		const cwd = options?.cwd ?? process.cwd();
 		const config = loadConfig(cwd);
 		const settings = config.provider;
-		const protectSecrets = session.protectSecrets ?? secretsEnabled(cwd);
+		const mode = session.secretMode ?? secretMode(cwd);
+		const protectSecrets = mode !== "off";
 		const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(
 			(bridgeTools || sideTurn) && options?.toolChoice !== "none" ? context : { ...context, tools: undefined },
 			config.askClaude?.name ?? "AskClaude",
@@ -939,6 +952,8 @@ async function runProvider(
 			? context.systemPrompt
 			: undefined;
 		const append = customPrompt || settings?.appendSystemPrompt === false ? undefined : [
+			// Auto protects explicit secrets in messages, not OMP's rendered project instructions.
+			mode === "auto" && options?.providerSessionState ? extractProjectInstructions(context.systemPrompt) : undefined,
 			protectSecrets ? undefined : extractAgentsAppend(cwd),
 			extractSkillsBlock(systemPromptText(context.systemPrompt), DEBUG ? debug : undefined),
 		].filter(Boolean).join("\n\n") || undefined;
@@ -1135,7 +1150,7 @@ export default function (pi: ExtensionAPI) {
 		if (!owner) return;
 		owner.ui = ctx.ui;
 		owner.rateLimitWarnings = rateLimitWarnings;
-		owner.protectSecrets = secretsEnabled(ctx.cwd);
+		owner.secretMode = secretMode(ctx.cwd);
 		session = owner;
 	});
 	pi.on("context", ({ messages }, ctx) => {
@@ -1167,7 +1182,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_before_compact", (event, ctx) => {
 		// Preserve file lists from compactions written by older bridge versions.
-		if (ctx.model?.baseUrl === PROVIDER_ID && !secretsEnabled(ctx.cwd)) {
+		if (ctx.model?.baseUrl === PROVIDER_ID && secretMode(ctx.cwd) === "off") {
 			reinjectPriorCompactionFileOps(event.branchEntries, event.preparation);
 		}
 	});
@@ -1286,7 +1301,7 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 
-				if (secretsEnabled(ctx.cwd)) {
+				if (secretMode(ctx.cwd) !== "off") {
 					return {
 						content: [{ type: "text" as const, text: "Error: AskClaude is unavailable while OMP secret protection is enabled." }],
 						isError: true,

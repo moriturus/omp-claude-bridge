@@ -1,6 +1,6 @@
 // Provider-path regression tests. Runs under `bun test` because src/index.ts
 // transitively imports Bun-only OMP runtime modules.
-import { afterAll, beforeAll, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, expect, mock, spyOn, test } from "bun:test";
 import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { calculateContextTokens, DEFAULT_COMPACTION_SETTINGS, generateSummary, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
 import { isUsageBackedContextOverflow } from "@oh-my-pi/pi-ai/error";
@@ -529,23 +529,36 @@ test.each(["assistant", "stream_event"])("the SDK result supplies missing final 
 	}
 });
 
-test("the provider does not send raw project instructions with secret protection active", async () => {
-	const cwd = join(claudeDir, "protected-project");
-	mkdirSync(cwd);
-	const marker = "RAW_PROJECT_SECRET_FIXTURE";
-	writeFileSync(join(cwd, "AGENTS.md"), `Synthetic instruction containing ${marker}`);
-	const settings = Settings.isolated();
-	cfgSecretsEnabled.set(settings, true);
-	queryPlan = async function* ({ options }) {
-		const prompt = options.systemPrompt;
-		const result = typeof prompt === "object" && prompt.append?.includes(marker) ? "raw instructions received" : "no raw instructions";
-		yield { type: "result", subtype: "success", is_error: false, result };
-	};
+test.each([
+	["off", true, "disk", undefined],
+	["auto", true, "project", []],
+	["auto", false, undefined, []],
+	["on", true, undefined, []],
+	[false, true, "disk", undefined],
+	[true, true, undefined, []],
+] as const)("project instruction loading with Hide Secrets set to %s (session: %s)", async (mode, stateful, source, settingSources) => {
+	const cwd = mkdtempSync(join(claudeDir, "instruction-loading-"));
+	const disk = "Disk-only project instruction";
+	const project = "OMP-rendered project instruction";
+	const suffix = "Adjacent host-only context";
+	writeFileSync(join(cwd, "AGENTS.md"), disk);
+	// Simulate the host's enum API while the development dependency still declares a boolean.
+	const setting = spyOn(cfgSecretsEnabled, "get").mockReturnValue(mode as boolean);
+	queryPlan = answer;
 	try {
-		const output = await withActiveSettings(settings, () =>
-			__test.streamClaudeAgentSdk(model, { messages: [user("answer")] }, { cwd }).result());
-		expect(textOf(output)).toBe("no raw instructions");
+		const options = useProvider("instruction-loading");
+		await __test.streamClaudeAgentSdk(model, {
+			systemPrompt: ["Host prompt", `<project-context>\n${project}\n</project-context>\n\n${suffix}`],
+			messages: [user("answer")],
+		}, { ...options, cwd, providerSessionState: stateful ? options.providerSessionState : undefined }).result();
+		const sent = requests.at(-1)?.options;
+		expect(sent?.settingSources).toEqual(settingSources);
+		const prompt = JSON.stringify(sent?.systemPrompt) ?? "";
+		expect(prompt.includes(disk)).toBe(source === "disk");
+		expect(prompt.includes(project)).toBe(source === "project");
+		expect(prompt).not.toContain(suffix);
 	} finally {
+		setting.mockRestore();
 		queryPlan = undefined;
 	}
 });
@@ -794,20 +807,18 @@ test("a skipped MCP call cannot shift another result; external tools and deferre
 	}
 }, 2000);
 
-test("AskClaude does not bypass active secret protection", async () => {
+test.each(["auto", "on", true] as const)("AskClaude does not bypass Hide Secrets %s", async (mode) => {
 	let tool: Parameters<ExtensionAPI["registerTool"]>[0];
 	activate({ on() {}, registerProvider() {}, registerTool(definition: typeof tool) { tool = definition; } } as unknown as ExtensionAPI);
-	const settings = Settings.isolated();
-	cfgSecretsEnabled.set(settings, true);
+	const setting = spyOn(cfgSecretsEnabled, "get").mockReturnValue(mode as boolean);
 	const ctx = { cwd: join(claudeDir, "protected-worktree"), getSystemPrompt: () => [] } as unknown as Parameters<typeof tool.execute>[4];
 	queryPlan = answer;
 	try {
-		const result = await withActiveSettings(settings, () => tool.execute(
-			"protected", { prompt: "delegate", mode: "none", isolated: true }, undefined, undefined, ctx,
-		));
+		const result = await tool.execute("protected", { prompt: "delegate", mode: "none", isolated: true }, undefined, undefined, ctx);
 		expect(result.isError).toBe(true);
 		expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("secret protection") }]);
 	} finally {
+		setting.mockRestore();
 		queryPlan = undefined;
 	}
 });
