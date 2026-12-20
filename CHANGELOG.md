@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.0]
+
+### Added
+- Fork Claude's transcript from an earlier completed turn when resuming a saved OMP session, including after restarting OMP. If the original transcript is unavailable or Hide Secrets is enabled, the bridge rebuilds from OMP's history.
+
+### Changed
+- Reuse the Claude Code process across compatible turns when Hide Secrets is off and strict MCP is enabled. Steering messages can change the next tool choice without restarting Claude.
+
 ## [0.16.4]
 
 ### Fixed

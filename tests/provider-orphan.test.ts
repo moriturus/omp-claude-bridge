@@ -27,6 +27,7 @@ function gate(): Gate {
 type QueryRequest = { prompt: string | AsyncIterable<SDKUserMessage>; options: Options };
 type QueryPlan = (request: QueryRequest) => AsyncGenerator<{ type: string } & Record<string, unknown>>;
 let queryPlan: QueryPlan | undefined;
+let forkPlan: ((id: string, options: { dir?: string; upToMessageId?: string }) => Promise<{ sessionId: string }>) | undefined;
 let sdkHasUsage = false;
 const requests: QueryRequest[] = [];
 
@@ -35,6 +36,10 @@ const releaseParent = gate();
 // Parent query: streams "Hel", waits, then streams "lo" and finishes.
 mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 	createSdkMcpServer: (definition: unknown) => ({ instance: definition }),
+	forkSession: (id: string, options: { dir?: string; upToMessageId?: string }) => {
+		if (!forkPlan) throw new Error("Unexpected transcript fork");
+		return forkPlan(id, options);
+	},
 	query: (request: QueryRequest) => {
 		requests.push(request);
 		async function* run() {
@@ -389,7 +394,7 @@ function convertIrcContext(messages: ContextEvent["messages"]): Context["message
 	return convertToLlm(contextHandler?.({ type: "context", messages }, { model })?.messages ?? messages);
 }
 
-test.each(["compacted", "redirected by parent IRC", "redirected by peer IRC", "steered by the user"] as const)("a tool turn %s imports its results without feeding the old Claude query", async (kind) => {
+test.each(["compacted", "redirected by parent IRC", "redirected by peer IRC", "steered by the user"] as const)("a tool turn %s applies the latest instructions before continuing", async (kind) => {
 	const compacted = kind === "compacted";
 	const byUser = kind === "steered by the user";
 	const byPeer = kind === "redirected by peer IRC";
@@ -408,23 +413,9 @@ test.each(["compacted", "redirected by parent IRC", "redirected by peer IRC", "s
 			expect(transcript).not.toContain(stop);
 			expect(transcript).not.toContain(firstSteer);
 			expect(transcript).not.toContain(secondSteer);
-			if (compacted) {
-				expect(transcript).toContain("summary of the earlier conversation");
-				expect(transcript).not.toContain("discarded full history");
-			} else {
-				expect(transcript).toContain("discarded full history");
-				if (byUser) {
-					if (typeof prompt === "string") throw new Error("Expected a multimodal steer");
-					const [sent] = await Array.fromAsync(prompt);
-					expect(sent?.message.content).toEqual([
-						{ type: "text", text: firstSteer },
-						{ type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } },
-						{ type: "text", text: secondSteer },
-					]);
-				} else {
-					expect(prompt).toBe(stop);
-				}
-			}
+			expect(compacted).toBe(true);
+			expect(transcript).toContain("summary of the earlier conversation");
+			expect(transcript).not.toContain("discarded full history");
 			expect(transcript).toContain('"type":"tool_result"');
 			expect(transcript.match(/the actual file contents/g)).toHaveLength(1);
 			expect(transcript.match(/the other completed result/g)).toHaveLength(1);
@@ -449,8 +440,35 @@ test.each(["compacted", "redirected by parent IRC", "redirected by peer IRC", "s
 		const server = sdk.mcpServers?.["custom-tools"];
 		if (!server || !("instance" in server)) throw new Error("Expected an SDK MCP server");
 		const instance = server.instance as unknown as { tools: { handler(input: object): Promise<unknown> }[] };
-		const result = instance.tools[0].handler(decision.updatedInput ?? {});
+		let delivered = false;
+		const result = instance.tools[0].handler(decision.updatedInput ?? {}).then(value => {
+			delivered = true;
+			return value;
+		});
+		const parallel = await sdk.canUseTool!("mcp__custom-tools__read", {}, {
+			signal: new AbortController().signal, toolUseID: "call_parallel", mcpServer: { name: "custom-tools", source: "sdk" },
+		});
+		if (parallel.behavior !== "allow") throw new Error("Expected approval for the parallel tool");
+		const other = instance.tools[0].handler(parallel.updatedInput ?? {});
+		if (typeof prompt === "string") throw new Error("Expected streamed input");
+		const input = prompt[Symbol.asyncIterator]();
+		await input.next();
 		waiting.open();
+		if (!compacted) {
+			await setImmediate();
+			expect(delivered).toBe(false);
+			const sent = await input.next();
+			expect(sent.value?.priority).toBe("next");
+			expect(sent.value?.message.content).toEqual(byUser ? [
+				{ type: "text", text: firstSteer },
+				{ type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } },
+				{ type: "text", text: secondSteer },
+			] : stop);
+			const advance = input.next();
+			expect(await other).toMatchObject({ content: [{ text: "the other completed result" }] });
+			yield { type: "result", subtype: "success", is_error: false, result: "answered after the steer" };
+			await advance;
+		}
 		oldResult.resolve(await result);
 		yield { type: "result", subtype: "success", is_error: false, result: "answered from the old history" };
 	};
@@ -475,6 +493,11 @@ test.each(["compacted", "redirected by parent IRC", "redirected by peer IRC", "s
 			role: "user", content: [{ type: "image", mimeType: "image/png", data: "aGk=" }, { type: "text", text: secondSteer }], timestamp: 7,
 		});
 		const outcome = await __test.streamClaudeAgentSdk(model, { tools, messages: convertIrcContext(messages) }, options).result();
+		if (!compacted) {
+			expect(textOf(outcome)).toBe("answered after the steer");
+			expect(requests.at(-1)?.options.resume).toBeUndefined();
+			return;
+		}
 		expect(textOf(outcome)).toBe("answered from the rebuilt history");
 		expect(await oldResult.promise).toMatchObject({ isError: true });
 		expect(outcome.usage.totalTokens).toBe(80);
@@ -617,6 +640,99 @@ test("disposing a child session cannot invalidate the parent's Claude conversati
 	}
 });
 
+test.each(["live", "restart", "restart with a noncanonical ID", "restart after rotation", "missing source", "fresh", "protected"] as const)("uses the right history when diverging from a saved session (%s)", async (scenario) => {
+	const artifacts = mkdtempSync(join(claudeDir, "branch-points-"));
+	const cwd = join(claudeDir, "project");
+	const savedId = "saved-session";
+	const tools = [{ name: "read", description: "Read", parameters: { type: "object", properties: {} } }] as Context["tools"];
+	const settings = Settings.isolated();
+	cfgSecretsEnabled.set(settings, false);
+	function open(sessionId: string) {
+		let beforeRequest: (event: { payload: unknown }, ctx: unknown) => void = () => {};
+		activate({
+			on(event: string, handler: typeof beforeRequest) {
+				if (event === "before_provider_request") beforeRequest = handler;
+			},
+			registerProvider() {},
+			registerTool() {},
+		} as unknown as ExtensionAPI);
+		const sessionManager = {
+			getSessionId: () => savedId,
+			getSessionFile: () => join(artifacts, "session.jsonl"),
+			getArtifactsDir: () => artifacts,
+		};
+		return {
+			...useProvider(sessionId),
+			onPayload: (payload: unknown) => beforeRequest({ payload }, { cwd, sessionManager }),
+		};
+	}
+	const initialTransport = scenario === "restart with a noncanonical ID" || scenario === "restart after rotation" ? "existing-transport" : savedId;
+	let options = open(initialTransport);
+	const ask = (messages: Context["messages"]) => withActiveSettings(settings, () =>
+		__test.streamClaudeAgentSdk(model, { messages, tools }, options).result());
+	const initial = user("first question", 1);
+	const originalId = "11111111-1111-4111-8111-111111111111";
+	const completedUuid = "22222222-2222-4222-8222-222222222222";
+	const requestsBefore = requests.length;
+	const expectFork = scenario !== "fresh" && scenario !== "protected";
+	const expectNative = expectFork && scenario !== "missing source";
+	let forkAttempts = 0;
+	forkPlan = async (id, forkOptions) => {
+		forkAttempts++;
+		expect(id).toBe(originalId);
+		expect(forkOptions).toEqual({ dir: cwd, upToMessageId: completedUuid });
+		if (!expectNative) throw new Error("Source transcript unavailable");
+		return { sessionId: "forked-claude" };
+	};
+	queryPlan = async function* ({ prompt, options: sdk }) {
+		const input = typeof prompt === "string" ? undefined : prompt[Symbol.asyncIterator]();
+		const content = typeof prompt === "string" ? prompt : (await input?.next())?.value?.message.content;
+		if (content !== initial.content) {
+			expect(content).toBe("try another branch");
+			if (!expectNative) {
+				const transcript = readFileSync(getSessionPath(sdk.resume!, cwd, claudeDir), "utf8");
+				expect(transcript).toContain("first answer");
+				expect(transcript).not.toContain("second answer");
+			} else {
+				expect(sdk.resume).toBe("forked-claude");
+			}
+			yield { type: "result", subtype: "success", is_error: false, result: "alternate answer" };
+			return;
+		}
+		yield { type: "assistant", uuid: completedUuid, message: { id: "first", content: [{ type: "text", text: "first answer" }] } };
+		yield { type: "result", subtype: "success", is_error: false, session_id: originalId };
+		const followup = await input?.next();
+		expect(followup?.value?.message.content).toBe("second question");
+		yield { type: "assistant", uuid: "33333333-3333-4333-8333-333333333333", message: { id: "second", content: [{ type: "text", text: "second answer" }] } };
+		yield { type: "result", subtype: "success", is_error: false, session_id: originalId };
+	};
+	try {
+		const first = await ask([initial]);
+		expect(textOf(first)).toBe("first answer");
+		const second = await ask([initial, first, user("second question", 2)]);
+		expect(textOf(second)).toBe("second answer");
+		expect(requests.length - requestsBefore).toBe(1);
+
+		if (scenario !== "live") {
+			for (const state of options.providerSessionState.values()) state.close();
+			options = open(scenario === "fresh" ? "rotated-transport" : scenario === "restart after rotation" ? savedId : initialTransport);
+		}
+		if (scenario === "protected") cfgSecretsEnabled.set(settings, true);
+
+		const alternate = await ask([initial, first, user("try another branch", 3)]);
+		expect(textOf(alternate)).toBe("alternate answer");
+		expect(requests.length - requestsBefore).toBe(2);
+		expect(forkAttempts).toBe(expectFork ? 1 : 0);
+		if (scenario === "fresh" || scenario === "protected") {
+			expect(() => readFileSync(join(artifacts, "claude-bridge-anchors-v1.json"), "utf8")).toThrow(/ENOENT/);
+		}
+	} finally {
+		for (const state of options.providerSessionState.values()) state.close();
+		forkPlan = undefined;
+		queryPlan = undefined;
+	}
+});
+
 test("AskClaude errors and early cancellation are tool failures", async () => {
 	let tool: Parameters<ExtensionAPI["registerTool"]>[0];
 	activate({ on() {}, registerProvider() {}, registerTool(definition: typeof tool) { tool = definition; } } as unknown as ExtensionAPI);
@@ -735,8 +851,9 @@ test("a skipped MCP call cannot shift another result; external tools and deferre
 	const pricedModel = { ...model, cost: { input: 1, output: 10, cacheRead: 2, cacheWrite: 3 } };
 	const observed = Promise.withResolvers<unknown>();
 	queryPlan = async function* (request) {
-		if (typeof request.prompt !== "string") {
+		if (request.options.resume) {
 			expect(request.options.resume).toBe("mcp-test-session");
+			if (typeof request.prompt === "string") throw new Error("Expected an image in the deferred notice");
 			const [sent] = await Array.fromAsync(request.prompt);
 			expect(sent?.message.content).toEqual([
 				{ type: "text", text: "deferred notice" },

@@ -5,7 +5,7 @@ import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { defaultConvertToLlm, SUMMARIZATION_SYSTEM_PROMPT } from "@oh-my-pi/pi-agent-core/compaction";
-import { createSdkMcpServer, query, type EffortLevel, type Options, type Query, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, forkSession, query, type EffortLevel, type Options, type Query, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import * as tui from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils/sanitize-text";
@@ -26,7 +26,8 @@ import { extractAgentsAppend } from "./agents-md.js";
 import { jsonSchemaToZodShape } from "./typebox-to-zod.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
 import { rateLimitNotice } from "./rate-limit.js";
-import { messageAnchor, prepareSession, type SessionState } from "./session-sync.js";
+import { canResumeSession, historyKey, messageAnchor, prepareSession, type SessionState } from "./session-sync.js";
+import { SessionAnchors } from "./session-anchors.js";
 import { claudeUsageProvider } from "./usage.js";
 
 type AskClaudeTheme = Parameters<NonNullable<Parameters<ExtensionAPI["registerTool"]>[0]["renderCall"]>>[2];
@@ -417,6 +418,7 @@ type SecretMode = "off" | "auto" | "on";
 
 class BridgeSession {
 	transcript?: SessionState;
+	readonly anchors = new SessionAnchors(debug);
 	current?: QueryContext;
 	ui?: ExtensionUIContext;
 	rateLimitWarnings?: Map<string | undefined, { message: string; resetsAt?: number }>;
@@ -426,12 +428,13 @@ class BridgeSession {
 		this.current?.abort();
 		this.current = undefined;
 		this.transcript = undefined;
+		this.anchors.clear();
 	}
 }
 
 // The host's onPayload callback dispatches to the extension runner for the
 // requesting session, including after /fresh changes the provider-facing ID.
-const payloadSessions = new WeakMap<object, BridgeSession>();
+const payloadSessions = new WeakMap<object, { owner: BridgeSession; sideTurn: boolean; bridgeTools: boolean; transportId?: string }>();
 const ircInterrupt = Symbol("omp-irc-interrupt");
 
 function secretMode(cwd: string): SecretMode {
@@ -755,7 +758,9 @@ async function consumeQuery(
 		blocksAtMessageStart = run.turnBlocks.length;
 	};
 	try {
-		for await (const message of sdkQuery) {
+		for (;;) {
+			const { value: message } = await sdkQuery.next();
+			if (!message) break;
 			if (message.type === "system" && message.subtype === "init") {
 				sessionId = message.session_id;
 			} else if (message.type === "rate_limit_event") {
@@ -782,10 +787,12 @@ async function consumeQuery(
 						appendText(run, message.result);
 					}
 				}
+				if (run.sendInput) break;
 			} else if (message.type === "stream_event" && message.parent_tool_use_id == null) {
 				if (message.event.type === "message_start") markAssistantMessage(message.event.message.id);
 				processStreamEvent(message.event, toolNames, model, run);
 			} else if (message.type === "assistant" && message.parent_tool_use_id == null) {
+				run.assistantUuid = message.error ? undefined : message.uuid;
 				markAssistantMessage(message.message.id);
 				processAssistantMessage(message, toolNames, run);
 			}
@@ -817,6 +824,11 @@ function streamClaudeAgentSdk(model: Model, context: Context, options?: SimpleSt
 	let run = owner.current;
 	const sideTurn = options?.parentSessionId !== undefined &&
 		options.sessionId?.startsWith(`${options.parentSessionId}:side:`) === true;
+	if (!sideTurn && run?.resumeTurn && !options?.signal?.aborted) {
+		if (run.resumeTurn(model, context, options, stream)) return stream;
+		run.abort();
+		run = undefined;
+	}
 	let steerFrom: number | undefined;
 	if (!sideTurn && run?.turnToolCallIds.size && !run.currentPiStream) {
 		const { results, stopIdx } = _extractAllToolResults(context.messages);
@@ -829,26 +841,33 @@ function streamClaudeAgentSdk(model: Model, context: Context, options?: SimpleSt
 			}
 		}
 		const rewritten = historyBoundary(context.messages) !== historyBoundary(run.latestMessages);
-		if (rewritten || steerFrom !== undefined) {
-			// Giving the old query its tool results would let it continue without the steer.
+		const { turnToolCallIds, sendInput } = run;
+		const matching = results.filter((r) => r.toolCallId && turnToolCallIds.has(r.toolCallId));
+		const steer = !rewritten && steerFrom !== undefined && sendInput &&
+			new Set(matching.map(r => r.toolCallId)).size === turnToolCallIds.size
+			? promptFromMessages(context.messages.slice(steerFrom))
+			: undefined;
+		if (rewritten || (steerFrom !== undefined && !steer)) {
 			debug(rewritten ? "provider: restarting SDK query after history rewrite" : "provider: restarting SDK query for steering");
 			run.abort();
 			run = undefined;
-		} else {
-			const ids = run.turnToolCallIds;
-			const matching = results.filter((r) => r.toolCallId && ids.has(r.toolCallId));
-			if (matching.length) {
-				startTurn(run, model, stream);
-				run.setAbortSignal(options?.signal);
-				if (!run.currentPiStream) return stream;
-				run.latestMessages = context.messages;
+		} else if (matching.length) {
+			startTurn(run, model, stream);
+			run.setAbortSignal(options?.signal);
+			if (!run.currentPiStream) return stream;
+			run.latestMessages = context.messages;
+			if (steer && sendInput) {
+				sendInput({
+					type: "user", message: { role: "user", content: steer }, parent_tool_use_id: null, priority: "next",
+				}, matching);
+			} else {
 				for (let i = stopIdx + 1; i < context.messages.length; i++) {
 					const message = context.messages[i];
 					if (message.role !== "toolResult") run.deferredMessages.push(message);
 				}
 				run.deliverToolResults(matching);
-				return stream;
 			}
+			return stream;
 		}
 	}
 
@@ -865,7 +884,7 @@ function streamClaudeAgentSdk(model: Model, context: Context, options?: SimpleSt
 		target.secretMode = owner.secretMode;
 		target.ui = owner.ui;
 		target.rateLimitWarnings = owner.rateLimitWarnings;
-		if (!run) target.transcript = owner.transcript;
+		if (!run || run.resumeTurn) target.transcript = owner.transcript;
 	}
 	const next = new QueryContext(context.messages);
 	startTurn(next, model, stream);
@@ -885,7 +904,38 @@ async function runProvider(
 	steerFrom: number | undefined,
 ): Promise<void> {
 	let running: Query | undefined;
+	let closeInput: (() => void) | undefined;
+	let finishIdle: (() => void) | undefined;
 	let aborted = false;
+
+	function streamingPrompt(initial: SDKPrompt): AsyncIterable<SDKUserMessage> {
+		type Input = { message: SDKUserMessage; results?: McpResult[] };
+		let next = Promise.withResolvers<Input | undefined>();
+		let closed = false;
+		closeInput = () => {
+			closed = true;
+			next.resolve(undefined);
+		};
+		run.sendInput = (message, results) => next.resolve({ message, results });
+		return (async function* () {
+			yield { type: "user", message: { role: "user", content: initial }, parent_tool_use_id: null };
+			while (!closed) {
+				const input = await next.promise;
+				if (!input || closed) return;
+				next = Promise.withResolvers<Input | undefined>();
+				yield input.message;
+				// The SDK requests the next frame after handing the steer to Claude Code.
+				if (!closed && input.results) run.deliverToolResults(input.results);
+			}
+		})();
+	}
+	async function notifyHost(requestOptions: SimpleStreamOptions | undefined): Promise<void> {
+		if (!requestOptions?.onPayload) return;
+		const payload = { model: model.id };
+		payloadSessions.set(payload, { owner: session, sideTurn, bridgeTools, transportId: requestOptions.sessionId });
+		await requestOptions.onPayload(payload, model);
+	}
+
 	const release = () => {
 		if (session.current === run) session.current = undefined;
 		run.releaseToolCalls();
@@ -893,7 +943,9 @@ async function runProvider(
 	};
 	run.abort = () => {
 		aborted = true;
-		session.transcript = undefined;
+		if (!run.resumeTurn) session.transcript = undefined;
+		finishIdle?.();
+		closeInput?.();
 		try { running?.close(); } catch (error) { debug("provider: close failed", error); }
 		release();
 		finishTurn(run, "aborted", "Operation aborted");
@@ -901,17 +953,14 @@ async function runProvider(
 	run.setAbortSignal(options?.signal);
 
 	try {
-		if (options?.onPayload) {
-			const payload = { model: model.id };
-			payloadSessions.set(payload, session);
-			await options.onPayload(payload, model);
-		}
+		await notifyHost(options);
 		if (aborted) return;
 		const cwd = options?.cwd ?? process.cwd();
 		const config = loadConfig(cwd);
 		const settings = config.provider;
 		const mode = session.secretMode ?? secretMode(cwd);
 		const protectSecrets = mode !== "off";
+		if (protectSecrets) session.anchors.clear();
 		const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(
 			(bridgeTools || sideTurn) && options?.toolChoice !== "none" ? context : { ...context, tools: undefined },
 			config.askClaude?.name ?? "AskClaude",
@@ -937,7 +986,21 @@ async function runProvider(
 		const userPrompt = promptFromMessages(input);
 		let prompt = userPrompt ?? "Continue from the conversation above.";
 		const previous = protectSecrets ? undefined : session.transcript;
-		let sessionId = prepareSession(previous, userPrompt ? priorMessages : messages, cwd, {
+		const history = userPrompt ? priorMessages : messages;
+		const bookmark = !sideTurn && !protectSecrets && session.anchors.size && history.at(-1)?.role === "assistant" &&
+			(!previous || !canResumeSession(previous, history, cwd))
+			? session.anchors.get(historyKey(cwd, history)) : undefined;
+		let forkedId: string | undefined;
+		if (bookmark?.modelId === model.id) {
+			try {
+				({ sessionId: forkedId } = await forkSession(bookmark.sessionId, { dir: cwd, upToMessageId: bookmark.uuid }));
+				debug("syncResult: path=fork", forkedId);
+			} catch (error) {
+				debug("provider: could not fork transcript; rebuilding", error);
+			}
+			if (aborted) return;
+		}
+		let sessionId = forkedId ?? prepareSession(previous, history, cwd, {
 			customToolNameToSdk,
 			modelId: model.id,
 			hooks: {
@@ -945,18 +1008,19 @@ async function runProvider(
 				verifyWrittenSession: (path, id, count, dir) => verifyWrittenSession(path, id, count, dir, session.ui),
 			},
 		});
-		const forkSession = sideTurn && previous !== undefined && sessionId === previous.sessionId;
+		const forkSideTurn = sideTurn && previous !== undefined && sessionId === previous.sessionId;
 
 		// Standalone completions supply their own instructions but have no session obfuscator.
 		const customPrompt = !options?.providerSessionState && !protectSecrets && context.systemPrompt?.length
 			? context.systemPrompt
 			: undefined;
-		const append = customPrompt || settings?.appendSystemPrompt === false ? undefined : [
+		const buildAppend = (systemPrompt: Context["systemPrompt"]) => customPrompt || settings?.appendSystemPrompt === false ? undefined : [
 			// Auto protects explicit secrets in messages, not OMP's rendered project instructions.
-			mode === "auto" && options?.providerSessionState ? extractProjectInstructions(context.systemPrompt) : undefined,
+			mode === "auto" && options?.providerSessionState ? extractProjectInstructions(systemPrompt) : undefined,
 			protectSecrets ? undefined : extractAgentsAppend(cwd),
-			extractSkillsBlock(systemPromptText(context.systemPrompt), DEBUG ? debug : undefined),
+			extractSkillsBlock(systemPromptText(systemPrompt), DEBUG ? debug : undefined),
 		].filter(Boolean).join("\n\n") || undefined;
+		const append = buildAppend(context.systemPrompt);
 		const reasoningOff = options?.disableReasoning === true || options?.forceReasoningOff === true;
 		const effort = !reasoningOff && options?.reasoning
 			? (model.thinking?.effortMap?.[options.reasoning] as EffortLevel | undefined) ?? REASONING_TO_EFFORT[options.reasoning]
@@ -991,19 +1055,98 @@ async function runProvider(
 			},
 		};
 
+		function rememberTranscript(): void {
+			if (protectSecrets || !sessionId || !run.currentPiStream || !run.turnOutput) {
+				session.transcript = undefined;
+				return;
+			}
+			const history = run.latestMessages;
+			const uuid = run.assistantUuid;
+			const completedKey = uuid ? historyKey(cwd, history, run.turnOutput) : undefined;
+			session.transcript = { sessionId, cursor: history.length, cwd, head: messageAnchor(history[0]), tail: messageAnchor(history.at(-1)), completedKey };
+			if (!sideTurn && uuid && completedKey) {
+				session.anchors.record(completedKey, { sessionId, uuid, modelId: model.id });
+			}
+		}
+
+		const settingsKey = JSON.stringify(config);
+		const toolsKey = JSON.stringify(mcpTools);
+		const promptKey = JSON.stringify(context.systemPrompt);
+		const requestKey = JSON.stringify([options?.sessionId, options?.reasoning, options?.disableReasoning, options?.forceReasoningOff,
+			options?.toolChoice, options?.maxTokens, options?.cacheRetention]);
+		function waitForNextTurn(transcript: SessionState): Promise<{ prompt: SDKPrompt; options: SimpleStreamOptions | undefined } | undefined> {
+			const next = Promise.withResolvers<{ prompt: SDKPrompt; options: SimpleStreamOptions | undefined } | undefined>();
+			const expiry = setTimeout(() => run.abort(), 5 * 60_000);
+			expiry.unref();
+			finishIdle = () => {
+				clearTimeout(expiry);
+				run.resumeTurn = undefined;
+				next.resolve(undefined);
+			};
+			run.resumeTurn = (nextModel, nextContext, nextOptions, nextStream) => {
+				const nextKey = JSON.stringify([nextOptions?.sessionId, nextOptions?.reasoning, nextOptions?.disableReasoning, nextOptions?.forceReasoningOff,
+					nextOptions?.toolChoice, nextOptions?.maxTokens, nextOptions?.cacheRetention]);
+				if (nextModel.id !== model.id || (nextOptions?.cwd ?? process.cwd()) !== cwd || nextKey !== requestKey ||
+					secretMode(cwd) !== "off" || JSON.stringify(nextContext.systemPrompt) !== promptKey ||
+					JSON.stringify(loadConfig(cwd)) !== settingsKey || buildAppend(nextContext.systemPrompt) !== append ||
+					JSON.stringify(resolveMcpTools(nextContext, config.askClaude?.name ?? "AskClaude").mcpTools) !== toolsKey) return false;
+				const length = transcript.cursor + 1;
+				const tail = nextContext.messages.slice(length);
+				if (!tail.length || tail.some(message => message.role === "assistant" || message.role === "toolResult") ||
+					!canResumeSession(transcript, nextContext.messages.slice(0, length), cwd)) return false;
+				const prompt = promptFromMessages(tail);
+				if (!prompt) return false;
+
+				startTurn(run, nextModel, nextStream);
+				run.latestMessages = nextContext.messages;
+				next.resolve({ prompt, options: nextOptions });
+				finishIdle?.();
+				run.setAbortSignal(nextOptions?.signal);
+				return true;
+			};
+			return next.promise;
+		}
+
 		let tag = "provider";
 		while (prompt && !aborted) {
-			const fork = forkSession && tag === "provider";
+			const fork = forkSideTurn && tag === "provider";
 			// Each SDK query owns its MCP transport, so re-create the server on continuation.
-			running = query({
-				prompt: typeof prompt === "string" ? prompt : wrapPromptStream(prompt),
-				options: { ...queryOptions, resume: sessionId, ...(fork ? { forkSession: true } : {}), mcpServers: buildMcpServers(mcpTools, run, bridgeTools), ...makeCliDebugOptions(tag) },
-			});
+			const initial = prompt;
+			const sdkPrompt = tag === "provider" && bridgeTools && mcpTools.length && queryOptions.strictMcpConfig && !protectSecrets
+				? streamingPrompt(initial)
+				: typeof initial === "string" ? initial : wrapPromptStream(initial);
 			run.streamedMessageId = undefined;
 			try {
-				sessionId = (await consumeQuery(running, customToolNameToPi, model, run, session)) ?? (fork ? undefined : sessionId);
+				running = query({
+					prompt: sdkPrompt,
+					options: { ...queryOptions, resume: sessionId, ...(fork ? { forkSession: true } : {}), mcpServers: buildMcpServers(mcpTools, run, bridgeTools), ...makeCliDebugOptions(tag) },
+				});
+				for (;;) {
+					sessionId = (await consumeQuery(running, customToolNameToPi, model, run, session)) ?? (fork ? undefined : sessionId);
+					if (aborted || !run.sendInput || !run.assistantUuid || !run.currentPiStream || run.deferredMessages.length ||
+						run.turnOutput?.stopReason === "length") break;
+					rememberTranscript();
+					const transcript = session.transcript;
+					if (!transcript) break;
+					run.releaseToolCalls();
+					run.setAbortSignal();
+					const next = waitForNextTurn(transcript);
+					finishTurn(run, "stop");
+					const turn = await next;
+					finishIdle = undefined;
+					if (!turn || aborted) return;
+					await notifyHost(turn.options);
+					if (aborted) return;
+					if (secretMode(cwd) !== "off") throw new Error("Hide Secrets changed before the Claude turn was sent");
+					debug("syncResult: path=live", sessionId);
+					run.streamedMessageId = undefined;
+					run.sendInput({ type: "user", message: { role: "user", content: turn.prompt }, parent_tool_use_id: null });
+				}
 			} finally {
-				try { running.close(); } catch (error) { debug("provider: close failed", error); }
+				closeInput?.();
+				closeInput = undefined;
+				run.sendInput = undefined;
+				try { running?.close(); } catch (error) { debug("provider: close failed", error); }
 				running = undefined;
 			}
 			if (aborted) return;
@@ -1013,10 +1156,7 @@ async function runProvider(
 			tag = "continuation";
 		}
 
-		const history = run.latestMessages;
-		session.transcript = !protectSecrets && sessionId && run.currentPiStream
-			? { sessionId, cursor: history.length, cwd, head: messageAnchor(history[0]), tail: messageAnchor(history.at(-1)) }
-			: undefined;
+		if (!aborted) rememberTranscript();
 		release();
 		finishTurn(run, run.turnOutput?.stopReason === "length" ? "length" : "stop");
 	} catch (error) {
@@ -1146,12 +1286,21 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_provider_request", (event, ctx) => {
 		const payload = event.payload;
 		if (payload === null || typeof payload !== "object") return;
-		const owner = payloadSessions.get(payload);
-		if (!owner) return;
+		const binding = payloadSessions.get(payload);
+		if (!binding) return;
+		const { owner, sideTurn } = binding;
 		owner.ui = ctx.ui;
 		owner.rateLimitWarnings = rateLimitWarnings;
 		owner.secretMode = secretMode(ctx.cwd);
-		session = owner;
+		if (binding.bridgeTools && ctx.sessionManager?.getSessionFile()) {
+			const directory = ctx.sessionManager.getArtifactsDir();
+			if (directory) {
+				const path = join(directory, "claude-bridge-anchors-v1.json");
+				const savedId = ctx.sessionManager.getSessionId();
+				owner.anchors.bind(path, binding.transportId ?? savedId, savedId, owner.secretMode !== "off");
+			}
+		}
+		if (!sideTurn) session = owner;
 	});
 	pi.on("context", ({ messages }, ctx) => {
 		if (ctx.model?.provider !== PROVIDER_ID) return;
@@ -1177,8 +1326,13 @@ export default function (pi: ExtensionAPI) {
 	});
 	// OMP owns transport disposal on clear/fresh, switch and shutdown. Tree
 	// navigation and compaction can rewrite history without disposing it.
-	pi.on("session_compact", () => { if (session) session.transcript = undefined; });
-	pi.on("session_tree", () => { if (session) session.transcript = undefined; });
+	const invalidateTranscript = () => {
+		if (!session) return;
+		if (session.current?.resumeTurn) session.current.abort();
+		session.transcript = undefined;
+	};
+	pi.on("session_compact", invalidateTranscript);
+	pi.on("session_tree", invalidateTranscript);
 
 	pi.on("session_before_compact", (event, ctx) => {
 		// Preserve file lists from compactions written by older bridge versions.
