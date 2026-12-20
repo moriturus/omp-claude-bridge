@@ -203,6 +203,8 @@ Standalone OMP completions such as subagent labels use the supplied system promp
 
 The bridge registers the canonical OMP Anthropic catalog entries. Each OMP session owns its Claude transport and transcript independently. `/fresh` gives the current history a new Claude session, while `/clear` starts without the old history. AskClaude uses a temporary copy of the current OMP history unless `isolated` is set. The Agent SDK resolves authentication.
 
+With Hide Secrets off and strict MCP enabled, compatible turns with bridged tools share one Claude Code process for up to five idle minutes. Steering messages can reach Claude before it sees the tool results, without restarting the query. When switching to an earlier completed point, the bridge forks Claude's transcript if it has a matching branch point; otherwise it rebuilds from OMP's history. For saved OMP sessions, branch points survive restarts as long as the Claude transcript still exists on disk. The bridge stores only history fingerprints and transcript identifiers. `/fresh` and `/clear` start a new Claude conversation, and Hide Secrets prevents reuse of an older Claude transcript.
+
 OMP side requests such as composer predictions and recaps keep the bridged tool definitions for prompt-cache reuse, but cannot execute tools. Compatible side requests fork the Claude transcript rather than appending to the main conversation.
 
 ## Debugging

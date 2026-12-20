@@ -1,5 +1,6 @@
-import type { AssistantMessage, AssistantMessageEventStream, Context, Model } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
+import type { AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { McpResult } from "./extract-tool-results.js";
+import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 
 type StreamedBlock = AssistantMessage["content"][number] & { index?: number; partialJson?: string };
 
@@ -10,6 +11,9 @@ export class QueryContext {
 	private readonly approvedToolCalls = new Map<string, string>();
 	turnToolCallIds = new Set<string>();
 	deferredMessages: Context["messages"] = [];
+	sendInput?: (message: SDKUserMessage, results?: McpResult[]) => void;
+	resumeTurn?: (model: Model, context: Context, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream) => boolean;
+	assistantUuid?: string;
 	streamedMessageId?: string;
 	usageBase?: AssistantMessage["usage"];
 	abort: () => void = () => {};
@@ -86,5 +90,6 @@ export class QueryContext {
 		};
 		this.turnStarted = false;
 		this.usageBase = undefined;
+		this.assistantUuid = undefined;
 	}
 }

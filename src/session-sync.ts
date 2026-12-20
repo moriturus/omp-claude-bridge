@@ -1,6 +1,7 @@
 import type { Context } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import { createSession, repairToolPairing, type Session } from "cc-session-io";
 import { convertPiMessages } from "./convert.js";
+import { createHash } from "node:crypto";
 
 export interface SessionState {
 	sessionId: string;
@@ -8,10 +9,36 @@ export interface SessionState {
 	cwd: string;
 	head?: string;
 	tail?: string;
+	completedKey?: string;
 }
 
 export function messageAnchor(message: Context["messages"][number] | undefined): string | undefined {
 	return message && `${message.role}:${message.timestamp}`;
+}
+
+// Identify model-visible history, not usage, presentation metadata or timestamps.
+export function historyKey(cwd: string, messages: Context["messages"], last?: Context["messages"][number]): string {
+	const hash = createHash("sha256").update(JSON.stringify(cwd));
+	const add = (message: Context["messages"][number]) => {
+		hash.update("\0").update(JSON.stringify([
+			message.role, message.content,
+			message.role === "toolResult" ? [message.toolCallId, message.toolName, message.isError] : undefined,
+		]));
+	};
+	for (const message of messages) add(message);
+	if (last) add(last);
+	return hash.digest("hex");
+}
+
+export function canResumeSession(previous: SessionState, history: Context["messages"], cwd: string): boolean {
+	if (previous.cwd !== cwd) return false;
+	if (previous.completedKey) {
+		return history.length === previous.cursor + 1 && historyKey(cwd, history) === previous.completedKey;
+	}
+	const trailing = history.length === previous.cursor + 1 ? history.at(-1) : undefined;
+	return (history.length === previous.cursor || (trailing?.role === "assistant" && trailing.provider === "claude-bridge")) &&
+		messageAnchor(history[0]) === previous.head &&
+		messageAnchor(history[previous.cursor - 1]) === previous.tail;
 }
 
 export interface SessionSyncHooks {
@@ -61,11 +88,7 @@ export function prepareSession(
 	} = {},
 ): string | undefined {
 	const debug = options.hooks?.debug ?? (() => {});
-	const trailing = previous && history.length === previous.cursor + 1 ? history.at(-1) : undefined;
-	if (previous?.cwd === cwd &&
-		(history.length === previous.cursor || (trailing?.role === "assistant" && trailing.provider === "claude-bridge")) &&
-		messageAnchor(history[0]) === previous.head &&
-		messageAnchor(history[previous.cursor - 1]) === previous.tail) {
+	if (previous && canResumeSession(previous, history, cwd)) {
 		debug(`syncResult: path=reuse sessionId=${previous.sessionId} cursor=${previous.cursor}`);
 		return previous.sessionId;
 	}
