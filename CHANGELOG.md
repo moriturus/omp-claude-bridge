@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.18.0]
+
+### Added
+- Claude Opus 5.6 and Sonnet 5.6 are available in the model picker when the OMP catalog includes them. AskClaude's `opus` and `sonnet` shortcuts then select 5.6; use the full 5.5 model IDs to keep the previous models.
+
 ## [0.17.0]
 
 ### Added

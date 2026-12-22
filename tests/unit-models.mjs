@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { MODEL_IDS_IN_ORDER, buildModels, resolveModel } from "../src/models.ts";
 
 const catalog = [
-	...MODEL_IDS_IN_ORDER.map((id, index) => ({
+	...[...new Set([...MODEL_IDS_IN_ORDER, "claude-opus-5-6", "claude-sonnet-5-6"])].map((id, index) => ({
 		id,
 		name: `Catalog model ${index}`,
 		api: "anthropic-messages",
@@ -50,9 +50,9 @@ test("buildModels omits canonical IDs missing from the catalog", () => {
 test("resolveModel supports exact and ordered partial lookup", () => {
 	const models = buildModels(catalog);
 
-	assert.equal(resolveModel(models, MODEL_IDS_IN_ORDER[5])?.id, MODEL_IDS_IN_ORDER[5]);
-	assert.equal(resolveModel(models, "OPUS")?.id, "claude-opus-5-5");
-	assert.equal(resolveModel(models, "sonnet")?.id, "claude-sonnet-5-5");
+	assert.equal(resolveModel(models, "claude-opus-5-5")?.id, "claude-opus-5-5");
+	assert.equal(resolveModel(models, "OPUS")?.id, "claude-opus-5-6");
+	assert.equal(resolveModel(models, "sonnet")?.id, "claude-sonnet-5-6");
 	assert.equal(resolveModel(models, "haiku")?.id, "claude-haiku-5-5");
 	assert.equal(resolveModel(models, "fable")?.id, "claude-fable-5-1");
 	assert.equal(resolveModel(models, "does-not-exist"), undefined);

@@ -115,16 +115,20 @@ The bridge exposes these canonical picker entries:
 
 - `claude-bridge/claude-fable-5-1`
 - `claude-bridge/claude-fable-5`
+- `claude-bridge/claude-opus-5-6`
 - `claude-bridge/claude-opus-5-5`
 - `claude-bridge/claude-opus-5`
 - `claude-bridge/claude-opus-4-8`
 - `claude-bridge/claude-opus-4-7`
 - `claude-bridge/claude-opus-4-6`
+- `claude-bridge/claude-sonnet-5-6`
 - `claude-bridge/claude-sonnet-5-5`
 - `claude-bridge/claude-sonnet-5`
 - `claude-bridge/claude-sonnet-4-6`
 - `claude-bridge/claude-haiku-5-5`
 - `claude-bridge/claude-haiku-4-5`
+
+Opus 5.6 and Sonnet 5.6 require an OMP catalog that includes them (OMP 19.8.7 or newer) and access on your Claude account. These models cannot turn thinking off; OMP 19.8.8 or newer uses their lowest effort instead.
 
 Bash commands issued by Claude Code get a 120-second default timeout (matching Claude Code's default), since OMP's bash has no timeout by default.
 
@@ -148,7 +152,7 @@ You can also bake it into a skill or AGENTS.md, e.g. *"Always call AskClaude to 
 | --------- | ------ | ----------- |
 | `prompt` | string | The question or task for Claude Code. |
 | `mode` | `read` (default), `none`, `full` | `read` = filesystem reads/searches and web search/fetch; `none` = no tools; `full` = read/write/bash. Lock `full` out with `allowFullMode: false`. |
-| `model` | `opus` (default), `sonnet`, `haiku`, or a full id | Which Claude model handles the delegation. |
+| `model` | `opus` (default), `sonnet`, `haiku`, or a full id | `opus` and `sonnet` select 5.6 when present in the OMP catalog. To keep using 5.5, pass `claude-opus-5-5` or `claude-sonnet-5-5` explicitly. |
 | `thinking` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | Effort level, or `off` to disable thinking. |
 | `isolated` | boolean (default `false`) | When `true`, Claude gets a clean session with no conversation history. |
 
