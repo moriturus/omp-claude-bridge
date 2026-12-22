@@ -153,7 +153,7 @@ You can also bake it into a skill or AGENTS.md, e.g. *"Always call AskClaude to 
 | `prompt` | string | The question or task for Claude Code. |
 | `mode` | `read` (default), `none`, `full` | `read` = filesystem reads/searches and web search/fetch; `none` = no tools; `full` = read/write/bash. Lock `full` out with `allowFullMode: false`. |
 | `model` | `opus` (default), `sonnet`, `haiku`, or a full id | `opus` and `sonnet` select 5.6 when present in the OMP catalog. To keep using 5.5, pass `claude-opus-5-5` or `claude-sonnet-5-5` explicitly. |
-| `thinking` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | Effort level, or `off` to disable thinking. |
+| `thinking` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | Effort level, or `off` to disable thinking on models that support it. |
 | `isolated` | boolean (default `false`) | When `true`, Claude gets a clean session with no conversation history. |
 
 `read` exposes `Read`, `Glob`, `Grep`, `WebFetch`, and `WebSearch`. `none` exposes no tools. Both modes skip Claude Code user and project settings and treat the prompt literally, without file-mention or slash-command expansion. `full` can use write and shell tools as permitted by Claude Code settings; the bridge does not bypass those permissions.
