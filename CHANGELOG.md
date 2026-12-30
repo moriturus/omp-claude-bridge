@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.18.1]
+
+### Fixed
+- Restore compatibility with recent Oh My Pi releases that no longer export the legacy `Text` component. AskClaude cards still render on older supported versions.
+- Update to Claude Agent SDK 0.3.358 and keep the minimum supported Oh My Pi version at 19.0.1.
+
 ## [0.18.0]
 
 ### Added

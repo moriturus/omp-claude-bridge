@@ -8,7 +8,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import type { ContextEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
 import type { ContextEventResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { Settings, withActiveSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
+import { cfgSecretsEnabled, type SecretsMode } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { AssistantMessage, Context, Model, ProviderSessionState } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import { getSessionPath } from "cc-session-io";
@@ -100,10 +100,17 @@ const lateChildResultContext: Context = {
 };
 
 let claudeDir = "";
+let projectSettings: Settings;
 const previousClaudeDir = process.env.CLAUDE_CONFIG_DIR;
-beforeAll(() => {
+beforeAll(async () => {
 	claudeDir = mkdtempSync(join(tmpdir(), "claude-bridge-provider-"));
 	process.env.CLAUDE_CONFIG_DIR = claudeDir;
+	const cwd = join(claudeDir, "project");
+	mkdirSync(cwd);
+	// Resume and delegation scenarios require an explicit opt-out of Hide Secrets.
+	projectSettings = await Settings.loadReadOnly({
+		cwd, agentDir: claudeDir, overrides: { "secrets.enabled": "off" },
+	});
 });
 afterAll(() => {
 	if (previousClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
@@ -146,7 +153,7 @@ test.each([
 	const systemPrompt = ["Write a short label for this task.", "Return only the label."];
 	const options = useProvider("label");
 	const settings = Settings.isolated();
-	cfgSecretsEnabled.set(settings, protectSecrets);
+	cfgSecretsEnabled.set(settings, protectSecrets ? "on" : "off");
 	queryPlan = answer;
 	try {
 		await withActiveSettings(settings, () => __test.streamClaudeAgentSdk(
@@ -205,7 +212,7 @@ function textOf(output: AssistantMessage) {
 }
 
 function useProvider(sessionId: string, providerSessionState = new Map<string, ProviderSessionState>()) {
-	return { cwd: join(claudeDir, "project"), sessionId, providerSessionState };
+	return { cwd: projectSettings.getCwd(), sessionId, providerSessionState };
 }
 
 async function* answer(request: QueryRequest) {
@@ -565,8 +572,8 @@ test.each([
 	const project = "OMP-rendered project instruction";
 	const suffix = "Adjacent host-only context";
 	writeFileSync(join(cwd, "AGENTS.md"), disk);
-	// Simulate the host's enum API while the development dependency still declares a boolean.
-	const setting = spyOn(cfgSecretsEnabled, "get").mockReturnValue(mode as boolean);
+	// Also exercise legacy hosts that returned booleans.
+	const setting = spyOn(cfgSecretsEnabled, "get").mockReturnValue(mode as SecretsMode);
 	queryPlan = answer;
 	try {
 		const options = useProvider("instruction-loading");
@@ -593,7 +600,7 @@ test("secret protection rebuilds previously unprotected Claude history", async (
 	try {
 		const previous = await __test.streamClaudeAgentSdk(model, { messages: [original] }, options).result();
 		const settings = Settings.isolated();
-		cfgSecretsEnabled.set(settings, true);
+		cfgSecretsEnabled.set(settings, "on");
 		queryPlan = async function* (request) {
 			const id = request.options.resume;
 			const transcript = id && id !== "test-session" ? readFileSync(getSessionPath(id, options.cwd, claudeDir), "utf8") : "";
@@ -646,7 +653,7 @@ test.each(["live", "restart", "restart with a noncanonical ID", "restart after r
 	const savedId = "saved-session";
 	const tools = [{ name: "read", description: "Read", parameters: { type: "object", properties: {} } }] as Context["tools"];
 	const settings = Settings.isolated();
-	cfgSecretsEnabled.set(settings, false);
+	cfgSecretsEnabled.set(settings, "off");
 	function open(sessionId: string) {
 		let beforeRequest: (event: { payload: unknown }, ctx: unknown) => void = () => {};
 		activate({
@@ -717,7 +724,7 @@ test.each(["live", "restart", "restart with a noncanonical ID", "restart after r
 			for (const state of options.providerSessionState.values()) state.close();
 			options = open(scenario === "fresh" ? "rotated-transport" : scenario === "restart after rotation" ? savedId : initialTransport);
 		}
-		if (scenario === "protected") cfgSecretsEnabled.set(settings, true);
+		if (scenario === "protected") cfgSecretsEnabled.set(settings, "on");
 
 		const alternate = await ask([initial, first, user("try another branch", 3)]);
 		expect(textOf(alternate)).toBe("alternate answer");
@@ -743,6 +750,7 @@ test("AskClaude errors and early cancellation are tool failures", async () => {
 	try {
 		const result = await tool.execute("err", { prompt: "delegate", isolated: true }, undefined, undefined, ctx);
 		expect(result.isError).toBe(true);
+		expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("provider rejected the query") }]);
 		const before = requests.length;
 		const cancelled = await tool.execute("abort", { prompt: "delegate", isolated: true }, AbortSignal.abort(), undefined, ctx);
 		expect(cancelled.isError).toBe(true);
@@ -927,7 +935,7 @@ test("a skipped MCP call cannot shift another result; external tools and deferre
 test.each(["auto", "on", true] as const)("AskClaude does not bypass Hide Secrets %s", async (mode) => {
 	let tool: Parameters<ExtensionAPI["registerTool"]>[0];
 	activate({ on() {}, registerProvider() {}, registerTool(definition: typeof tool) { tool = definition; } } as unknown as ExtensionAPI);
-	const setting = spyOn(cfgSecretsEnabled, "get").mockReturnValue(mode as boolean);
+	const setting = spyOn(cfgSecretsEnabled, "get").mockReturnValue(mode as SecretsMode);
 	const ctx = { cwd: join(claudeDir, "protected-worktree"), getSystemPrompt: () => [] } as unknown as Parameters<typeof tool.execute>[4];
 	queryPlan = answer;
 	try {
@@ -951,7 +959,8 @@ test("AskClaude cannot run full mode in a worktree that forbids it", async () =>
 	try {
 		activate({ on() {}, registerProvider() {}, registerTool(definition: typeof tool) { tool = definition; } } as unknown as ExtensionAPI);
 		const ctx = { cwd, getSystemPrompt: () => [] } as unknown as Parameters<typeof tool.execute>[4];
-		const result = await tool.execute("restricted", { prompt: "delegate", mode: "full", isolated: true }, undefined, undefined, ctx);
+		const result = await withActiveSettings(projectSettings, () =>
+			tool.execute("restricted", { prompt: "delegate", mode: "full", isolated: true }, undefined, undefined, ctx));
 		expect(result.isError).toBe(true);
 		expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("full mode is disabled") }]);
 	} finally {

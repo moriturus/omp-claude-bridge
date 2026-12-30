@@ -1,5 +1,5 @@
 import { createAssistantMessageEventStream as newAssistantMessageEventStream, StringEnum, Type, getModels, type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type SimpleStreamOptions, type Tool, type Usage } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
-import { type ExtensionAPI, type ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionRender, ExtensionRows, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
 import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
@@ -33,15 +33,16 @@ import { claudeUsageProvider } from "./usage.js";
 type AskClaudeTheme = Parameters<NonNullable<Parameters<ExtensionAPI["registerTool"]>[0]["renderCall"]>>[2];
 type AskClaudeSpan = { text: string; color: Parameters<AskClaudeTheme["fg"]>[0]; bold?: true };
 
-function renderAskClaude(theme: AskClaudeTheme, spans: AskClaudeSpan[]): InstanceType<typeof tui.Text> {
-	// OMP 19.2's host accepts nodes; the 19.1 development types still describe Text.
-	if ("jsx" in tui && typeof tui.jsx === "function") {
+function renderAskClaude(theme: AskClaudeTheme, spans: AskClaudeSpan[]): ExtensionRender {
+	if (typeof tui.jsx === "function") {
 		return tui.jsx("text", {
 			wrap: "word",
 			spans: spans.map(({ text, color, bold }) => ({ t: sanitizeText(text), s: bold ? `${color} strong` : color })),
-		}) as InstanceType<typeof tui.Text>;
+		});
 	}
-	return new tui.Text(spans.map(({ text, color, bold }) => theme.fg(color, bold ? theme.bold(text) : text)).join(""), 0, 0);
+	// OMP 19.0–19.1 use Text instead of JSX nodes.
+	const { Text } = tui as typeof tui & { Text: new (text: string, paddingX: number, paddingY: number) => ExtensionRows };
+	return new Text(spans.map(({ text, color, bold }) => theme.fg(color, bold ? theme.bold(text) : text)).join(""), 0, 0);
 }
 
 function calculateCost(model: Model, usage: Usage): Usage["cost"] {
