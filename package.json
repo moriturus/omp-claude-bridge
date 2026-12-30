@@ -1,6 +1,6 @@
 {
 	"name": "omp-claude-bridge",
-	"version": "0.18.0",
+	"version": "0.18.1",
 	"private": false,
 	"description": "Oh My Pi extension that runs Claude Code through the official Claude Agent SDK as a model provider and AskClaude delegation tool.",
 	"keywords": [
@@ -42,12 +42,12 @@
 	},
 	"type": "module",
 	"dependencies": {
-		"@anthropic-ai/claude-agent-sdk": "^0.3.329",
-		"@anthropic-ai/sdk": "^1.11.0",
-		"@modelcontextprotocol/sdk": "^1.32.2",
-		"cc-session-io": "^0.4.1",
+		"@anthropic-ai/claude-agent-sdk": "^0.3.358",
+		"@anthropic-ai/sdk": "^1.25.0",
+		"@modelcontextprotocol/sdk": "^1.32.3",
+		"cc-session-io": "^0.4.2",
 		"change-case": "^5.4.4",
-		"typebox": "^1.4.7",
+		"typebox": "^1.4.13",
 		"zod": "^4.6.7"
 	},
 	"peerDependencies": {
@@ -75,14 +75,14 @@
 		}
 	},
 	"devDependencies": {
-		"@oh-my-pi/pi-agent-core": "^19.1.0",
-		"@oh-my-pi/pi-ai": "^19.1.0",
-		"@oh-my-pi/pi-coding-agent": "^19.1.0",
-		"@oh-my-pi/pi-tui": "^19.1.0",
-		"@oh-my-pi/pi-utils": "^19.1.0",
-		"@types/node": "^26.6.6",
-		"tsx": "^4.23.15",
-		"typescript": "^7.0.2"
+		"@oh-my-pi/pi-agent-core": "^19.8.16",
+		"@oh-my-pi/pi-ai": "^19.8.16",
+		"@oh-my-pi/pi-coding-agent": "^19.8.16",
+		"@oh-my-pi/pi-tui": "^19.8.16",
+		"@oh-my-pi/pi-utils": "^19.8.16",
+		"@types/node": "^26.6.12",
+		"tsx": "^4.23.16",
+		"typescript": "^7.1.2"
 	},
 	"trustedDependencies": [
 		"esbuild"

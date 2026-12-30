@@ -18,7 +18,7 @@ Requirements:
 - Bun (required for the full test suite; npm is not a substitute)
 - Oh My Pi 19.0.1 or newer for end-to-end testing ([omp.sh](https://omp.sh))
 
-The development lockfiles use Oh My Pi 19.1.0. For a smoke test of Bash-mounted tool commands, use the 19.1.0 CLI or newer.
+Use the Oh My Pi CLI version resolved in the development lockfiles for end-to-end checks. Bash-mounted tool commands require the 19.1.0 CLI or newer.
 
 ## Developing against a live Oh My Pi
 
